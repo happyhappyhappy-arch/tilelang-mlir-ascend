@@ -8,14 +8,12 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
-  AUTOPILOT_SKILL_NAMES,
   CORE_SKILL_NAMES,
   END_MARKER,
   MANIFEST_SCHEMA_V1,
   MANIFEST_SCHEMA_V2,
   SKILL_NAMES,
   START_MARKER,
-  TARGET_SKILL_MAP,
   adoptLegacy,
   applyUpgrade,
   atomicWrite,
@@ -42,6 +40,7 @@ import {
 } from '../../src/prompt.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const ASCEND_SKILLS = ['ascend950-device-profiling', 'ascend950-simulation', 'tilelang-ascend-generation'];
 const BIN_PATH = path.join(REPO_ROOT, 'bin', 'tilelang-harness.js');
 
 function withTempDir(fn) {
@@ -58,6 +57,23 @@ function withTempDir(fn) {
   }
   fs.rmSync(dir, { recursive: true, force: true });
   return result;
+}
+
+function runBin(bin, args, cwd) {
+  return withTempDir((tmp) => {
+    const output = path.join(tmp, 'stdout');
+    const fd = fs.openSync(output, 'w');
+    try {
+      const proc = spawnSync(process.execPath, [bin, ...args], {
+        cwd, encoding: 'utf8', stdio: ['ignore', fd, 'pipe'],
+      });
+      assert.ifError(proc.error);
+      assert.equal(proc.status, 0, proc.stderr);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return fs.readFileSync(output, 'utf8');
+  });
 }
 
 function makeFixtureBundle(root, { skillText = 'old', entryBody = 'old' } = {}) {
@@ -422,16 +438,16 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     assert.match(claudeMd, /\.claude\/skills\/tilelang-optimize\/SKILL\.md/);
     assert.doesNotMatch(claudeMd, /\.agents\/skills\/tilelang-optimize/);
 
-    const claudeSearchDoc = fs.readFileSync(
-      path.join(tmp, '.claude/skills/harness-resume/references/search-knowledge.md'),
+    const claudeProfilingDoc = fs.readFileSync(
+      path.join(tmp, '.claude/skills/ascend950-device-profiling/SKILL.md'),
       'utf8',
     );
-    assert.match(claudeSearchDoc, /\.claude\/skills\/harness-resume\/scripts\/searchctl\.py/);
-    assert.doesNotMatch(claudeSearchDoc, /\.agents\/skills\/harness-/);
+    assert.match(claudeProfilingDoc, /\.claude\/skills\/ascend950-device-profiling\/scripts\/parse_mark_stamp\.py/);
+    assert.doesNotMatch(claudeProfilingDoc, /\.agents\/skills\/ascend950-device-profiling\//);
 
     // External TileLang repo reference must NOT be rewritten.
     const claudeWorkflowDoc = fs.readFileSync(
-      path.join(tmp, '.claude/skills/harness-develop/references/tilelang-workflow.md'),
+      path.join(tmp, '.claude/skills/tilelang-ascend-generation/SKILL.md'),
       'utf8',
     );
     assert.match(claudeWorkflowDoc, /\.agents\/skills\/tilelang-ascend\/SKILL\.md/);
@@ -589,7 +605,7 @@ test('packed npm tarball initializes, doctors, and uninstalls in an isolated dir
     fs.mkdirSync(unpackDir);
     fs.mkdirSync(workspace);
 
-    const packRes = spawnSync('npm', ['pack', '--pack-destination', packDir], {
+    const packRes = spawnSync('npm', ['pack', '--cache', path.join(tmp, 'npm-cache'), '--pack-destination', packDir], {
       cwd: REPO_ROOT,
       encoding: 'utf8',
     });
@@ -602,54 +618,43 @@ test('packed npm tarball initializes, doctors, and uninstalls in an isolated dir
     });
     assert.equal(tarRes.status, 0, tarRes.stderr);
 
+    const contents = spawnSync('tar', ['-tzf', path.join(packDir, tgzName)], { encoding: 'utf8' });
+    assert.equal(contents.status, 0, contents.stderr);
+    const paths = contents.stdout.split('\n');
+    for (const required of [
+      'pyproject.toml', 'python/tilelang_harness/autopilot/__main__.py', 'targets/ascend/adapter.py',
+      'targets/ascend/examples/gemm/example_batch_gemm.py', 'knowledge/templates/pattern-card.md',
+      'docs/adding-a-target.md', 'README.md', 'README.zh-CN.md',
+    ]) assert.ok(paths.includes(`package/${required}`), required);
+    assert.doesNotMatch(contents.stdout, /__pycache__|\.py[co]$/m);
+
     const packedBin = path.join(unpackDir, 'package', 'bin', 'tilelang-harness.js');
     assert.equal(fs.existsSync(packedBin), true);
 
-    const targetsRes = spawnSync(
-      process.execPath,
-      [packedBin, 'targets', '--json'],
-      { cwd: workspace, encoding: 'utf8' },
-    );
-    assert.equal(targetsRes.status, 0, targetsRes.stderr);
-    const packedTargets = JSON.parse(targetsRes.stdout);
+    const packedTargets = JSON.parse(runBin(packedBin, ['targets', '--json'], workspace));
     assert.ok(packedTargets.some((t) => t.name === 'cpu' && t.status === 'active'));
+    assert.deepEqual(packedTargets.find((t) => t.name === 'ascend').skills, ASCEND_SKILLS);
     assert.ok(packedTargets.some((t) => t.name === 'cuda' && t.status === 'placeholder'));
 
-    const initRes = spawnSync(
-      process.execPath,
-      [packedBin, 'init', '--workspace', workspace, '--host', 'claude-code'],
-      { cwd: workspace, encoding: 'utf8' },
-    );
-    assert.equal(initRes.status, 0, initRes.stderr);
+    runBin(packedBin, [
+      'init', '--workspace', workspace, '--host', 'claude-code', '--target', 'ascend', '--with-autopilot',
+    ], workspace);
     assert.deepEqual(
       fs.readdirSync(path.join(workspace, '.claude/skills')).sort(),
-      [...CORE_SKILL_NAMES].sort(),
+      [...ASCEND_SKILLS, 'tilelang-autopilot', 'tilelang-optimize', 'tilelang-distill'].sort(),
     );
 
-    const doctorRes = spawnSync(
-      process.execPath,
-      [packedBin, 'doctor', '--workspace', workspace, '--json'],
-      { cwd: workspace, encoding: 'utf8' },
-    );
-    assert.equal(doctorRes.status, 0, doctorRes.stderr);
-    const report = JSON.parse(doctorRes.stdout);
+    const report = JSON.parse(runBin(packedBin, ['doctor', '--workspace', workspace, '--json'], workspace));
     assert.equal(report.ok, true);
     assert.equal(report.installations[0].host, 'claude-code');
 
-    const uninstallRes = spawnSync(
-      process.execPath,
-      [packedBin, 'uninstall', '--workspace', workspace],
-      { cwd: workspace, encoding: 'utf8' },
-    );
-    assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
+    runBin(packedBin, ['uninstall', '--workspace', workspace], workspace);
     assert.equal(fs.existsSync(path.join(workspace, '.claude')), false);
   });
 });
 
 test('bin executable runs cleanly via subprocess', () => {
-  const res = spawnSync(process.execPath, [BIN_PATH, '--version'], { encoding: 'utf8' });
-  assert.equal(res.status, 0, res.stderr);
-  assert.match(res.stdout.trim(), /^\d+\.\d+\.\d+/);
+  assert.match(runBin(BIN_PATH, ['--version']).trim(), /^\d+\.\d+\.\d+/);
 });
 
 test('interactive menu state machine handles scope, navigation, multi-select, conflicts, and cancel', () => {
@@ -742,13 +747,13 @@ test('global install supports all 4 hosts simultaneously, rewrites ~/ paths, and
     );
 
     // Bundled script docs point to ~/ global skills while keeping external TileLang references untouched.
-    const codexSearchDoc = fs.readFileSync(
-      path.join(fakeHome, '.codex/skills/harness-resume/references/search-knowledge.md'),
+    const codexProfilingDoc = fs.readFileSync(
+      path.join(fakeHome, '.codex/skills/ascend950-device-profiling/SKILL.md'),
       'utf8',
     );
-    assert.match(codexSearchDoc, /~\/\.codex\/skills\/harness-resume\/scripts\/searchctl\.py/);
+    assert.match(codexProfilingDoc, /~\/\.codex\/skills\/ascend950-device-profiling\/scripts\/parse_mark_stamp\.py/);
     const codexWorkflowDoc = fs.readFileSync(
-      path.join(fakeHome, '.codex/skills/harness-develop/references/tilelang-workflow.md'),
+      path.join(fakeHome, '.codex/skills/tilelang-ascend-generation/SKILL.md'),
       'utf8',
     );
     assert.match(codexWorkflowDoc, /\.agents\/skills\/tilelang-ascend\/SKILL\.md/);
@@ -889,7 +894,7 @@ test('default lean install (--target cpu) installs only Layer 1 skills with zero
     assert.equal(parsed.with_autopilot, false);
 
     const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
-    assert.deepEqual(installed, [...CORE_SKILL_NAMES].sort());
+    assert.deepEqual(installed, ['tilelang-distill', 'tilelang-optimize']);
     assert.equal(installed.some((s) => s.includes('ascend')), false);
     assert.equal(installed.some((s) => s.startsWith('harness-')), false);
 
@@ -913,7 +918,7 @@ test('--target ascend installs core + Ascend target skills without Layer 2 autop
     assert.equal(parsed.with_autopilot, false);
 
     const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
-    const expected = [...CORE_SKILL_NAMES, ...TARGET_SKILL_MAP.ascend].sort();
+    const expected = [...CORE_SKILL_NAMES, ...ASCEND_SKILLS].sort();
     assert.deepEqual(installed, expected);
     assert.equal(installed.some((s) => s.startsWith('harness-')), false);
 
@@ -934,7 +939,7 @@ test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-f
     assert.equal(parsed.with_autopilot, true);
 
     const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
-    const expected = [...CORE_SKILL_NAMES, ...AUTOPILOT_SKILL_NAMES].sort();
+    const expected = ['tilelang-autopilot', 'tilelang-distill', 'tilelang-optimize'];
     assert.deepEqual(installed, expected);
     assert.equal(installed.some((s) => s.includes('ascend')), false);
 
@@ -944,17 +949,73 @@ test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-f
     ]);
     assert.equal(planRes.code, 0, planRes.stderr);
     const plan = JSON.parse(planRes.stdout);
-    assert.ok(plan.changes.some((c) => c.path.includes('ascend-roofline/SKILL.md')));
+    assert.ok(plan.changes.some((c) => c.path.includes('ascend950-simulation/SKILL.md')));
 
     const applyRes = await runCliInProcess([
       'upgrade', '--apply', plan.id, '--local', '--dir', tmp, '--target', 'cpu,ascend',
     ]);
     assert.equal(applyRes.code, 0, applyRes.stderr);
-    assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend-roofline/SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend950-simulation/SKILL.md')), true);
 
     const rbRes = await runCliInProcess(['rollback', plan.id, '--local', '--dir', tmp]);
     assert.equal(rbRes.code, 0, rbRes.stderr);
-    assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend-roofline')), false);
+    assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend950-simulation')), false);
+  });
+});
+
+test('target packs discover skills by SKILL.md and retain ownership after a skill is retired', () => {
+  withTempDir((tmp) => {
+    const workspace = path.join(tmp, 'workspace');
+    fs.mkdirSync(workspace);
+    const target = path.join(tmp, 'targets', 'custom');
+    const skills = path.join(target, 'skills');
+    for (const name of ['zeta', 'alpha', 'support']) {
+      fs.mkdirSync(path.join(skills, name), { recursive: true });
+    }
+    fs.writeFileSync(path.join(target, 'target.json'), JSON.stringify({ name: 'custom', status: 'active' }));
+    for (const name of ['zeta', 'alpha']) {
+      fs.writeFileSync(path.join(skills, name, 'SKILL.md'), `.agents/skills/${name}/scripts/tool.py`);
+    }
+    const options = { workspace, packageRoot: tmp, assetsRoot: path.join(REPO_ROOT, 'assets'),
+      host: HOSTS['claude-code'], targets: ['custom'] };
+    const result = installWorkspace(options);
+    assert.deepEqual(result.selected_skills, [...CORE_SKILL_NAMES, 'alpha', 'zeta']);
+    const installed = path.join(workspace, '.claude/skills/zeta/SKILL.md');
+    assert.equal(fs.readFileSync(installed, 'utf8'), '.claude/skills/zeta/scripts/tool.py');
+    fs.rmSync(path.join(skills, 'zeta'), { recursive: true });
+    const { plan } = prepareUpgrade(options);
+    applyUpgrade({ ...options, planId: plan.id });
+    assert.equal(fs.existsSync(installed), false);
+    runTransaction({ workspace, host: options.host, transactionId: plan.id, rollback: true });
+    assert.equal(fs.existsSync(installed), true);
+    uninstallWorkspace({ workspace, host: options.host });
+    assert.equal(fs.existsSync(installed), false);
+  });
+});
+
+test('upgrading an older Ascend bundle replaces retired skills and rollback restores them', () => {
+  withTempDir((tmp) => {
+    const assetsRoot = makeFixtureBundle(tmp);
+    const legacy = ['harness-example', 'ascend-roofline', 'tilelang-ascend-knowledge', 'ascend-mfu'];
+    for (const name of legacy.slice(1)) {
+      const dir = path.join(assetsRoot, 'skills', name);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), name);
+    }
+    const workspace = path.join(tmp, 'workspace');
+    fs.mkdirSync(workspace);
+    const result = installWorkspace({ workspace, assetsRoot, skillNames: legacy });
+    const manifest = JSON.parse(fs.readFileSync(result.manifest_path, 'utf8'));
+    delete manifest.skill_names; // Older manifests only recorded file ownership.
+    fs.writeFileSync(result.manifest_path, JSON.stringify(manifest));
+    const names = () => fs.readdirSync(result.skills_dir).sort();
+    const { plan } = prepareUpgrade({ workspace });
+    applyUpgrade({ workspace, planId: plan.id });
+    assert.deepEqual(names(), [...CORE_SKILL_NAMES, ...ASCEND_SKILLS, 'tilelang-autopilot'].sort());
+    runTransaction({ workspace, transactionId: plan.id, rollback: true });
+    assert.deepEqual(names(), legacy.sort());
+    uninstallWorkspace({ workspace });
+    assert.equal(fs.existsSync(result.skills_dir), false);
   });
 });
 

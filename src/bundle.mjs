@@ -277,7 +277,7 @@ export function resolveManagedTarget(baseRoot, relativePosix, layout) {
   const skillSegments = layout.skillsDir.split('/');
   const isManagedSkillFile = relativePosix.startsWith(skillPrefix)
     && parts.length >= skillSegments.length + 2
-    && isManagedSkillName(parts[skillSegments.length]);
+    && isManagedSkillName(parts[skillSegments.length], layout.skillNames);
   if (relativePosix !== layout.instructionFile && !isManagedSkillFile) {
     throw new Error(`unmanaged upgrade target: ${relativePosix}`);
   }
@@ -355,9 +355,13 @@ function walkFiles(dirPath, baseDir, out) {
   }
 }
 
-export function collectInventory(skillsSourceDir, skillNames, layout) {
+export function collectInventory(defaultRoot, skillNames, layout, skillRoots) {
   const files = {};
   for (const name of skillNames) {
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      throw new Error(`invalid bundled skill name: ${name}`);
+    }
+    const skillsSourceDir = skillRoots?.get(name) ?? defaultRoot;
     const skillDir = path.join(skillsSourceDir, name);
     if (!fs.existsSync(skillDir)) {
       throw new Error(`missing bundled skill directory: ${skillDir}`);
@@ -372,6 +376,20 @@ export function collectInventory(skillsSourceDir, skillNames, layout) {
     }
   }
   return files;
+}
+
+// Explicit names read a single fixture/legacy root. Normal installs use the selected target packs.
+function readBundle({ assetsRoot, packageRoot, skillNames, targets, withAutopilot }, hostLayout) {
+  const selection = skillNames === undefined
+    ? resolveSkillNames({ targets, withAutopilot, packageRoot, assetsRoot })
+    : null;
+  const names = selection?.skillNames ?? skillNames;
+  const layout = { ...hostLayout, skillNames: names };
+  return {
+    selection, layout,
+    entryText: loadSourceEntry(assetsRoot, layout),
+    filesMap: collectInventory(path.join(assetsRoot, 'skills'), names, layout, selection?.skillRoots),
+  };
 }
 
 export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageInfo(), selection = null) {
@@ -390,6 +408,7 @@ export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageI
     files: digests,
     entry_sha256: sha256(Buffer.from(normalizeEol(entryText).trim(), 'utf8')),
   };
+  if (layout.skillNames) manifest.skill_names = [...layout.skillNames];
   if (selection && Array.isArray(selection.targets) && selection.targets.length > 0) {
     manifest.targets = [...selection.targets];
     manifest.with_autopilot = Boolean(selection.withAutopilot);
@@ -411,7 +430,12 @@ export function parseManifest(rawManifest, fallbackLayout = getHostLayout(HOSTS.
   if (typeof rawManifest.entry_sha256 !== 'string' || !rawManifest.entry_sha256) {
     throw new Error('corrupted installation manifest: missing entry_sha256');
   }
-  const layout = layoutFromManifest(rawManifest, fallbackLayout);
+  const names = rawManifest.skill_names ?? [];
+  if (!Array.isArray(names) || names.some((name) => typeof name !== 'string' || !name
+    || name === '.' || name === '..' || /[\\/]/.test(name))) {
+    throw new Error('corrupted installation manifest: invalid skill names');
+  }
+  const layout = { ...layoutFromManifest(rawManifest, fallbackLayout), skillNames: names };
   return {
     raw: rawManifest,
     schema,
@@ -466,7 +490,7 @@ export function installWorkspace({
   homeDir = os.homedir(),
   host = HOSTS.codex,
   packageRoot = PACKAGE_ROOT,
-  assetsRoot = DEFAULT_ASSETS_ROOT,
+  assetsRoot = path.join(packageRoot, 'assets'),
   targets,
   withAutopilot = false,
   skillNames,
@@ -474,25 +498,12 @@ export function installWorkspace({
   packageInfo = getPackageInfo(),
   atomicWriter = atomicWrite,
 }) {
-  const layout = ensureLayout(host, scope);
-  const root = resolveBaseRoot({ scope: layout.scope, workspace, homeDir });
-  let effectiveSkillNames;
-  let selection = null;
-  if (skillNames !== undefined) {
-    effectiveSkillNames = skillNames;
-  } else {
-    const resolved = resolveSkillNames({
-      targets: targets ?? [DEFAULT_TARGET],
-      withAutopilot: Boolean(withAutopilot),
-      packageRoot,
-      assetsRoot,
-    });
-    effectiveSkillNames = resolved.skillNames;
-    selection = { targets: resolved.targets, withAutopilot: resolved.withAutopilot };
-  }
-  const skillsSourceDir = path.join(assetsRoot, 'skills');
-  const entryText = loadSourceEntry(assetsRoot, layout);
-  const filesMap = collectInventory(skillsSourceDir, effectiveSkillNames, layout);
+  const hostLayout = ensureLayout(host, scope);
+  const root = resolveBaseRoot({ scope: hostLayout.scope, workspace, homeDir });
+  const { selection, layout, entryText, filesMap } = readBundle({
+    assetsRoot, packageRoot, skillNames, targets, withAutopilot,
+  }, hostLayout);
+  const effectiveSkillNames = layout.skillNames;
   const expectedManifest = buildManifest(filesMap, entryText, layout, packageInfo, selection);
 
   // Validate symlinks and conflicts BEFORE writing anything.
@@ -611,7 +622,7 @@ export function prepareUpgrade({
   homeDir = os.homedir(),
   host = HOSTS.codex,
   packageRoot = PACKAGE_ROOT,
-  assetsRoot = DEFAULT_ASSETS_ROOT,
+  assetsRoot = path.join(packageRoot, 'assets'),
   targets,
   withAutopilot,
   skillNames,
@@ -626,28 +637,17 @@ export function prepareUpgrade({
   }
   const beforeParsed = parseManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')), layout);
   const beforeManifest = beforeParsed.raw;
-  const effectiveLayout = beforeParsed.layout;
-
-  let effectiveSkillNames;
-  let selection = null;
-  if (skillNames !== undefined) {
-    effectiveSkillNames = skillNames;
-  } else {
-    const priorSelection = inferSelectionFromManifest(beforeManifest);
-    const resolved = resolveSkillNames({
-      targets: targets !== undefined ? targets : priorSelection.targets,
-      withAutopilot: withAutopilot !== undefined ? Boolean(withAutopilot) : priorSelection.withAutopilot,
-      packageRoot,
-      assetsRoot,
-    });
-    effectiveSkillNames = resolved.skillNames;
-    selection = { targets: resolved.targets, withAutopilot: resolved.withAutopilot };
-  }
-
-  const skillsSourceDir = path.join(assetsRoot, 'skills');
-  const entryText = loadSourceEntry(assetsRoot, effectiveLayout);
-  const filesMap = collectInventory(skillsSourceDir, effectiveSkillNames, effectiveLayout);
-  const afterManifest = buildManifest(filesMap, entryText, effectiveLayout, packageInfo, selection);
+  const priorSelection = inferSelectionFromManifest(beforeManifest);
+  const bundle = readBundle({
+    assetsRoot, packageRoot, skillNames,
+    targets: targets ?? priorSelection.targets,
+    withAutopilot: withAutopilot ?? priorSelection.withAutopilot,
+  }, beforeParsed.layout);
+  const { filesMap, entryText } = bundle;
+  const afterManifest = buildManifest(filesMap, entryText, bundle.layout, packageInfo, bundle.selection);
+  const effectiveLayout = {
+    ...bundle.layout, skillNames: [...beforeParsed.layout.skillNames, ...bundle.layout.skillNames],
+  };
 
   const operations = [];
   const allPaths = Array.from(
@@ -764,7 +764,10 @@ function executeTransactionUnlocked({
     throw new Error('transaction was rolled back; generate a new upgrade plan');
   }
 
-  const effectiveLayout = parseManifest(afterManifest, layout).layout;
+  const afterLayout = parseManifest(afterManifest, layout).layout;
+  const effectiveLayout = {
+    ...afterLayout, skillNames: [...parseManifest(beforeManifest, layout).layout.skillNames, ...afterLayout.skillNames],
+  };
   const decoded = [];
   for (const op of journal.operations) {
     const targetFile = resolveManagedTarget(root, op.path, effectiveLayout);
@@ -817,7 +820,7 @@ export function applyUpgrade({
   host = HOSTS.codex,
   planId,
   packageRoot = PACKAGE_ROOT,
-  assetsRoot = DEFAULT_ASSETS_ROOT,
+  assetsRoot = path.join(packageRoot, 'assets'),
   targets,
   withAutopilot,
   skillNames,
@@ -1097,6 +1100,7 @@ function detectPython() {
   for (const candidate of candidates) {
     const res = spawnSync(candidate.cmd, candidate.args, {
       encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5000,
     });
     if (res.error || res.status !== 0) continue;
@@ -1120,32 +1124,17 @@ function detectPython() {
 function checkDirGitIgnore(dir, dirName) {
   const hasDir = fs.existsSync(path.join(dir, dirName));
   const slashName = `${dirName}/`;
-  const insideRes = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
-    cwd: dir,
-    encoding: 'utf8',
-    timeout: 5000,
-  });
+  const gitOptions = { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 };
+  const insideRes = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], gitOptions);
   if (!insideRes.error && insideRes.status === 0 && insideRes.stdout.trim() === 'true') {
-    const ignoreRes = spawnSync('git', ['check-ignore', '-q', '--', slashName], {
-      cwd: dir,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
+    const ignoreRes = spawnSync('git', ['check-ignore', '-q', '--', slashName], gitOptions);
     const ignored = ignoreRes.status === 0;
     let excludePath = null;
-    const absRes = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], {
-      cwd: dir,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
+    const absRes = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], gitOptions);
     if (!absRes.error && absRes.status === 0 && absRes.stdout.trim()) {
       excludePath = absRes.stdout.trim();
     } else {
-      const relRes = spawnSync('git', ['rev-parse', '--git-path', 'info/exclude'], {
-        cwd: dir,
-        encoding: 'utf8',
-        timeout: 5000,
-      });
+      const relRes = spawnSync('git', ['rev-parse', '--git-path', 'info/exclude'], gitOptions);
       if (!relRes.error && relRes.status === 0 && relRes.stdout.trim()) {
         excludePath = path.resolve(dir, relRes.stdout.trim());
       }
@@ -1304,23 +1293,11 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
   let upgradeAvailable = false;
   let selection = null;
   try {
-    let compareSkills;
-    if (skillNames !== undefined) {
-      compareSkills = skillNames;
-    } else {
-      const inferred = inferSelectionFromManifest(parsed.raw);
-      const resolved = resolveSkillNames({
-        targets: inferred.targets,
-        withAutopilot: inferred.withAutopilot,
-        packageRoot,
-        assetsRoot,
-      });
-      compareSkills = resolved.skillNames;
-      selection = { targets: resolved.targets, withAutopilot: resolved.withAutopilot };
-    }
-    const currentFiles = collectInventory(path.join(assetsRoot, 'skills'), compareSkills, effectiveLayout);
-    const currentEntry = loadSourceEntry(assetsRoot, effectiveLayout);
-    const expectedManifest = buildManifest(currentFiles, currentEntry, effectiveLayout, packageInfo, selection);
+    const bundle = readBundle({
+      ...inferSelectionFromManifest(parsed.raw), assetsRoot, packageRoot, skillNames,
+    }, effectiveLayout);
+    selection = bundle.selection;
+    const expectedManifest = buildManifest(bundle.filesMap, bundle.entryText, bundle.layout, packageInfo, selection);
     const scopeFlag = effectiveLayout.scope === 'global' ? '--global' : '--local';
     if (!sameManagedContent(parsed, expectedManifest)) {
       upgradeAvailable = true;
@@ -1366,7 +1343,7 @@ export function doctorWorkspace({
   homeDir = os.homedir(),
   host = null,
   packageRoot = PACKAGE_ROOT,
-  assetsRoot = DEFAULT_ASSETS_ROOT,
+  assetsRoot = path.join(packageRoot, 'assets'),
   skillNames,
   packageInfo = getPackageInfo(),
 }) {
