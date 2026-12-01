@@ -4,9 +4,9 @@
 
 **Lightweight, multi-backend kernel optimization toolkit and agent harness for [TileLang](https://github.com/tile-ai/tilelang).**
 
-Five deterministic measurement primitives · Ultra-thin principle-driven agent skills · Pluggable hardware targets · Optional autopilot.
+Five deterministic measurement primitives · Ultra-thin principle-driven agent skills · Pluggable hardware targets & KB · Optional autopilot.
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Targets](#hardware-targets) · [Adding a Target](docs/adding-a-target.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Targets](#hardware-targets) · [Adding a Target](docs/adding-a-target.md) · [Custom KB](docs/custom-kb.md)
 
 </div>
 
@@ -25,7 +25,7 @@ Layer 1 · Ultra-Thin Skills    tilelang-optimize + tilelang-distill (installed 
           └─ ~40-line principle-driven skills for Codex, Claude Code, Antigravity, and .agent.
 Layer 0 · Core Toolkit         tl-harness CLI + Thin MCP (eval, profile, roofline, verify, kb)
           └─ Pure Python >= 3.10 stdlib, zero .workspace/ ceremony, automatic history.jsonl logging.
-          └─ Pluggable Target SPI (targets/<name>/target.json)
+          └─ Pluggable Target SPI (targets/<name>/target.json) + Pluggable KB (tilelang_harness.kb)
 ```
 
 - **Zero ceremony by default**: Run `tl-harness` in any repository with no `.workspace/` folder and no mandatory Markdown forms. Every invocation emits one canonical JSON envelope and appends to `./history.jsonl`.
@@ -98,9 +98,13 @@ All five primitives share one canonical JSON envelope `{"operation","target","ok
 tl-harness verify --target cpu --env-only
 tl-harness verify --target cpu --actual out.json --expected ref.json --rtol 1e-3 --atol 1e-3
 
-# 2. Query shared + target-specific knowledge cards
-tl-harness kb --target cpu --query "roofline"
+# 2. Query, read, or distill via the pluggable knowledge backend (default: local)
+tl-harness kb --target cpu --query "roofline" --limit 10
 tl-harness kb --target cpu --read "core/foundations/eval-invariants.md"
+tl-harness kb --target cpu --distill '{"title":"Align tile to cache line","kind":"pattern","summary":"Avoid split loads on tail tiles"}'
+# Swap in your own RAG/vector DB or disable built-in KB when using an external MCP:
+# TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tl-harness kb --target cpu --query "tiling"
+# TILELANG_HARNESS_KB_BACKEND=none tl-harness kb --target cpu --query "tiling"
 
 # 3. Benchmark a zero-arg callable (module:callable)
 tl-harness eval --target cpu --fn my_kernel:run --warmup 3 --repeats 10
@@ -121,12 +125,16 @@ tl-harness mcp
 
 ---
 
-## Knowledge Base (`knowledge/` + `targets/<target>/knowledge/`)
+## Pluggable Knowledge Base (`tilelang_harness.kb`)
 
-Knowledge is split cleanly between universal kernel engineering principles and target-specific micro-architecture evidence:
+Knowledge retrieval and distillation are **swappable behind a minimal `KnowledgeBackend` protocol** (`python/tilelang_harness/kb/protocol.py`)—never a rigid Markdown lock-in. Select a backend via `--kb-backend`, MCP `kb_backend`, or `TILELANG_HARNESS_KB_BACKEND`:
+
+- **`local` (default)**: Zero-dependency Markdown scanner over `knowledge/` (`core/...`), active target `targets/<target>/knowledge/` (`<target>/...`), and optional `TILELANG_HARNESS_KB_DIRS`. `kb --distill` writes frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/kb-distilled/<target>/` without mutating repo-tracked files.
+- **Custom RAG / vector DB / wiki**: Point to `pkg.mod:factory`, `path/to/plugin.py:factory`, or a `tilelang_harness.kb_backends` entry point implementing `search`, `read`, and `distill`.
+- **`none`**: Cleanly disables the built-in KB when your agent already uses an external RAG or Wiki MCP server.
 
 ```text
-knowledge/                       # Shared, target-agnostic core KB
+knowledge/                       # Default local core KB (target-agnostic)
 ├── INDEX.md                     # Single entry routing table
 ├── foundations/                 # Eval invariants, roofline workflow, tiling & memory budgeting
 ├── families/                    # Algorithmic playbooks: attention, gemm, conv, reduction-norm
@@ -135,7 +143,7 @@ knowledge/                       # Shared, target-agnostic core KB
 targets/<target>/knowledge/      # Hardware-specific patterns & falsified anti-patterns
 ```
 
-After a verified optimization session, invoke `$tilelang-distill` (optional) to capture verified patterns or falsified dead ends with quantitative mechanisms and clear applicability boundaries.
+After a verified optimization session, invoke `$tilelang-distill` (or `tl-harness kb --distill`) to capture verified patterns or falsified dead ends into your active backend. See **[docs/custom-kb.md](docs/custom-kb.md)** for the 20-line custom RAG plugin guide and MCP configuration.
 
 ---
 
@@ -148,6 +156,7 @@ For large-scale, unattended multi-operator generation pipelines (e.g., coordinat
 ## Contributing & Development
 
 - **Adding CUDA, ROCm, or another accelerator**: See [docs/adding-a-target.md](docs/adding-a-target.md) for the 1-PR target pack guide using `targets/_template/` and `tests/targets/test_target_conformance.py`.
+- **Connecting your own RAG / vector DB / external MCP KB**: See [docs/custom-kb.md](docs/custom-kb.md).
 - **Architecture contract**: See [docs/architecture/wave0-contract.md](docs/architecture/wave0-contract.md) for the frozen SPI, CLI/MCP envelopes, and layer boundaries.
 - **Running tests**:
 

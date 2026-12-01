@@ -1,35 +1,33 @@
 ---
 name: tilelang-distill
-description: Optional post-optimization distillation of verified kernel optimization patterns and falsified anti-patterns into the shared or target-specific knowledge base.
+description: Optional post-optimization distillation of verified kernel patterns and falsified anti-patterns through the pluggable tilelang_harness.kb backend (local Markdown, custom RAG/vector store, or external MCP).
 ---
 
 # TileLang Distill
 
-Distill durable, reusable engineering knowledge after a verified optimization session so future runs avoid dead ends and start closer to roofline. Skip distillation if an experiment produced only one-off shape tuning without a general mechanism.
+Distill durable, reusable engineering knowledge after a verified optimization session so future runs avoid dead ends and start closer to roofline. Skip distillation for one-off shape tuning without a general mechanism.
 
-## Where Knowledge Lives
+## Pluggable Distillation Backends
 
-- **Target-agnostic** (`knowledge/`): Universal evaluation invariants, algorithmic family playbooks (`knowledge/families/<family>/PLAYBOOK.md`), and cross-backend tiling/roofline principles.
-- **Target-specific** (`targets/<target>/knowledge/`): Hardware-specific micro-architecture patterns (`patterns/*.md`) and falsified directions (`patterns/falsified/*.md`).
+Distill via `tl-harness kb --target <target> --distill <json-or-@file>` (or MCP `tilelang_harness_kb` with `distill`). Backend selection follows `--kb-backend` → `TILELANG_HARNESS_KB_BACKEND` → `local` (see `docs/custom-kb.md`):
 
-Start from the templates in `knowledge/templates/`:
-- `pattern-card.md` — a verified optimization technique with measurable gain.
-- `falsified-card.md` — a plausible idea disproven by modeling, profiling, or hardware runs.
-- `family-playbook.md` — operator-family architecture guide.
+- **`local` (default)**: Writes YAML-frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/kb-distilled/<target>/` without mutating repo-tracked `knowledge/`. When upstreaming cards into the repository, use `knowledge/templates/` (`pattern-card.md`, `falsified-card.md`, `family-playbook.md`) under `knowledge/` (target-agnostic) or `targets/<target>/knowledge/` (hardware-specific).
+- **Custom backend (`pkg.mod:factory` or `path/to/plugin.py:factory`)**: Calls `KnowledgeBackend.distill(entry, target=...)` to ingest directly into your RAG, vector DB, or team wiki.
+- **`none`**: Built-in KB is disabled—write distilled entries directly to your external RAG/Wiki MCP server instead.
 
-## Quality Bar
+## Entry Schema & Quality Bar
 
-Every distilled card must:
-1. **Explain the physical mechanism**: State what bottleneck signal triggered it, why it works (or failed) quantitatively (e.g., memory traffic, stall cycles, MFU/BWU delta), and the exact boundary where it stops applying.
+Pass a JSON object with required `title` and `summary`, plus optional `kind` (`pattern` | `falsified` | `playbook` | `note`, default `note`), `body`, `tags`, `id`, and `output_dir`. Every distilled entry must:
+
+1. **Explain the physical mechanism**: State the triggering roofline/profiler/counter signal, quantitative delta (memory traffic, stall cycles, MFU/BWU), and the exact boundary where it stops applying.
 2. **Stay clean and portable**: Strip private machine paths, local hostnames, temporary run IDs, and unverified speculation.
-3. **Preserve scope honesty**: Never put vendor-specific intrinsics or hardware assumptions into `knowledge/`; keep them under `targets/<target>/knowledge/`.
+3. **Preserve scope honesty**: Never put vendor-specific intrinsics or hardware assumptions into target-agnostic knowledge (`knowledge/`); keep them scoped to the target.
 
 ## Verification
 
-1. Add or update the card entry in the relevant `INDEX.md` (if present).
-2. Confirm the card is discoverable and readable via Layer 0:
+1. Confirm the distilled card is retrievable through your active backend (when not `none`):
    ```bash
    tl-harness kb --target <target> --query "<keyword>"
-   tl-harness kb --target <target> --read "<relative/card.md>"
+   tl-harness kb --target <target> --read "<card_id>"
    ```
-3. Run repository tests (`python3 -m pytest -q`) before committing.
+2. If upstreaming cards into repo-tracked `knowledge/` or `targets/<target>/knowledge/`, update `INDEX.md` (if present) and run `python3 -m pytest -q` before committing.
