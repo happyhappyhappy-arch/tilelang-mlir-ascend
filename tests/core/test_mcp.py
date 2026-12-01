@@ -35,6 +35,12 @@ def test_lifecycle_and_tools():
         assert "oneOf" not in schema
         assert schema["required"] == ["target", *required[tool["name"].removeprefix("tilelang_harness_")]]
         assert set(schema["properties"]["history"]["type"]) == {"string", "null"}
+        for key in ("project", "run"):
+            assert schema["properties"][key] == {"type": ["string", "null"]}
+        if tool["name"] == "tilelang_harness_kb":
+            assert schema["properties"]["distill"]["type"] == ["object", "null"]
+            assert schema["properties"]["limit"] == {"type": "integer", "default": 20, "minimum": 0}
+            assert schema["properties"]["kb_backend"]["type"] == ["string", "null"]
         assert schema["additionalProperties"] is False
 
 
@@ -58,6 +64,18 @@ def test_call_tools(verb, args, tmp_path, monkeypatch):
     assert record["response"] == logged
     assert record["arguments"].items() >= {"target": "cpu", **args}.items()
     assert "history" not in record["arguments"]
+
+
+def test_mcp_scoped_history(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
+    for project, run in [("first", "one"), ("first", "two"), ("second", "one")]:
+        args = dict(target="cpu", project=project, run=run, kb_backend="none")
+        envelope = call("kb", **args)["result"]["structuredContent"]
+        record = json.loads(Path(".tilelang-harness", project, "runs", run, "history.jsonl").read_text())
+        assert record["arguments"] == args and record["response"] == envelope
+    assert not Path("history.jsonl").exists()
+    assert call("kb", target="cpu", run="../bad")["result"]["isError"]
 
 
 def test_tool_failure_and_history_failure(tmp_path):

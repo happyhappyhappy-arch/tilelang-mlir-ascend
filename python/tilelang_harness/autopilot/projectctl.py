@@ -22,6 +22,8 @@ import tempfile
 
 from .records import Invalid, metadata
 
+DEFAULT_STATE_DIR = ".tilelang-harness"
+
 
 def require(condition, message):
     if not condition:
@@ -99,11 +101,11 @@ def git(path, *args):
 
 
 class Workspace:
-    def __init__(self, root):
+    def __init__(self, root, state_dir=DEFAULT_STATE_DIR):
         self.root = Path(root).expanduser().resolve(strict=True)
         require(self.root.is_dir(), "workspace root must be a directory")
-        self.directory = self.root / ".workspace"
-        require(not self.directory.is_symlink(), ".workspace must not be a symlink")
+        self.directory = self.root / state_dir
+        require(not self.directory.is_symlink(), f"{state_dir} must not be a symlink")
 
     def project(self, project_id):
         path = self.directory / name(project_id)
@@ -345,7 +347,8 @@ def main(argv=None):
         workspace = Workspace(args.workspace)
         if args.command == "list":
             result = {"projects": workspace.list(args.all),
-                      "legacy_present": (workspace.directory / "STATE.md").exists()}
+                      "legacy_present": (workspace.root / ".workspace" / "STATE.md").exists()
+                                        or (workspace.directory / "STATE.md").exists()}
         elif args.command == "create":
             result = workspace.create(args.project, args.title, args.owner)
         else:

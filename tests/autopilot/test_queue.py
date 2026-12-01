@@ -25,7 +25,7 @@ def test_dependencies_and_leases(ledger, module_cli):
         return {row["id"]: row["state"] for row in scheduler.view(ledger.store, ledger.store.load())["items"]}
 
     def space(name):
-        return [{"domain": "local", "path": ".workspace/demo/builds/" + name}]
+        return [{"domain": "local", "path": ".tilelang-harness/demo/builds/" + name}]
 
     enqueue(ledger, "first", workspaces=space("shared"))
     enqueue(ledger, "overlap", workspaces=space("shared/child"))

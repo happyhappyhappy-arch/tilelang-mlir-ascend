@@ -14,6 +14,8 @@ def _schema(properties, required=()):
         "type": "object",
         "properties": {
             "target": {"type": "string"},
+            "project": _NULLABLE_STRING,
+            "run": _NULLABLE_STRING,
             **properties,
             "history": {"type": ["string", "null"], "description": "History path, or null to disable."},
         },
@@ -53,8 +55,10 @@ _TOOLS = {
                  "env_only": {"type": "boolean", "default": False}}),
     ),
     "kb": (
-        "List, filter, or read core and target Markdown knowledge cards.",
-        _schema({"query": _NULLABLE_STRING, "read": _NULLABLE_STRING}),
+        "Search, read, or distill knowledge cards using the selected backend.",
+        _schema({"query": _NULLABLE_STRING, "read": _NULLABLE_STRING,
+                 "distill": {"type": ["object", "null"]}, "kb_backend": _NULLABLE_STRING,
+                 "limit": {"type": "integer", "default": 20, "minimum": 0}}),
     ),
 }
 
@@ -72,7 +76,8 @@ def _call_tool(params):
         raise ValueError("expected an object containing only declared tool arguments")
     if not arguments.keys() >= set(schema["required"]):
         raise ValueError(f"required arguments: {', '.join(schema['required'])}")
-    types = {str: "string", int: "integer", float: "number", bool: "boolean", type(None): "null"}
+    types = {str: "string", int: "integer", float: "number", bool: "boolean", dict: "object",
+             type(None): "null"}
     for key, value in arguments.items():
         expected = schema["properties"][key]["type"]
         actual = types.get(type(value))

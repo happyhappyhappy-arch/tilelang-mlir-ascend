@@ -24,7 +24,7 @@ PYTHON = Path(__file__).resolve().parents[2] / "python"
 def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, flags, key):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
-    argv = [verb, "--target", "cpu", *flags]
+    argv = [verb, "--target", "cpu", "--project", "suite", "--run", verb, *flags]
     if subprocess_mode:
         run = subprocess.run([sys.executable, "-m", "tilelang_harness", *argv],
                              env={**os.environ, "PYTHONPATH": str(PYTHON)},
@@ -46,9 +46,21 @@ def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, fl
     if verb == "roofline":
         assert report[key] is None
         assert (report["dtype"], report["engine"]) == ("fp16", "test")
-    record = json.loads(Path("history.jsonl").read_text())
+    record = json.loads(Path(".tilelang-harness", "suite", "runs", verb, "history.jsonl").read_text())
+    assert record["arguments"]["project"] == "suite" and record["arguments"]["run"] == verb
+    assert not Path("history.jsonl").exists()
     assert record["response"] == envelope
     assert not Path(".workspace").exists()
+
+
+@pytest.mark.parametrize("flag", ["--project", "--run"])
+def test_invalid_scope_prevents_execution(flag, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    args = ["profile", "--target", "cpu", "--fn", "builtins:list", "--output-dir", "profile"]
+    assert cli.main(args + [flag, "../escape", "--history", "explicit"]) == 1
+    envelope = json.loads(capsys.readouterr().out)
+    assert not envelope["ok"] and f"invalid {flag[2:]}" in envelope["error"]
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_history_switches_and_write_failure(tmp_path, monkeypatch, capsys):
