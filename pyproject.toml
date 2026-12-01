@@ -8,6 +8,9 @@ version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = []
 
+[project.scripts]
+tl-harness = "tilelang_harness.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["python"]
 
