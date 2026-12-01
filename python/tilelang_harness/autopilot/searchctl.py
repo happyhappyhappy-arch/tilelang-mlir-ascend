@@ -94,7 +94,8 @@ class Store:
         self.targets_dir = targets_dir
         self.root = Path(project).resolve()
         require(self.root.is_dir(), "project directory must exist")
-        self.workspace = projectctl.Workspace(self.root)
+        state_dir = ".workspace" if legacy else projectctl.DEFAULT_STATE_DIR
+        self.workspace = projectctl.Workspace(self.root, state_dir)
         self.legacy = legacy
         self.owner = owner
         require(not (legacy and project_id), "legacy and named project are mutually exclusive")
@@ -116,9 +117,9 @@ class Store:
         require(nonempty(relative) and not Path(relative).is_absolute(), "expected project-relative path")
         path = (self.root / relative).resolve()
         require(path.is_relative_to(self.root), "path escapes project")
-        if not self.legacy and path.is_relative_to(self.root / ".workspace"):
+        if not self.legacy and path.is_relative_to(self.workspace.directory):
             require(path.is_relative_to(self.records) or
-                    path.is_relative_to(self.root / ".workspace/environments"),
+                    path.is_relative_to(self.workspace.directory / "environments"),
                     "reference belongs to another project")
         return path
 
@@ -845,8 +846,8 @@ class Store:
                       "approval_sha256": source["sha256"]}
             validate_cooled(cooled)
             directory = self.local(output)
-            require(not directory.is_relative_to((self.root / ".workspace").resolve()),
-                    "cooled output must be outside .workspace")
+            require(not directory.is_relative_to(self.workspace.directory.resolve()),
+                    "cooled output must be outside .tilelang-harness")
             path = directory / f"{key}--{decision['id']}.json"
             require(path.exists() or revision == len(revisions), "approval refers to stale hot revision")
             with lock(directory):

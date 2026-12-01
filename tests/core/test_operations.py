@@ -1,4 +1,6 @@
 import json
+import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +9,8 @@ import pytest
 
 from tilelang_harness.cli import main
 from tilelang_harness.core import operations as ops
-from tilelang_harness.core.history import HISTORY_SCHEMA, dumps_json, resolve_history_path
+from tilelang_harness.core import (DEFAULT_PROJECT, HISTORY_SCHEMA, RUNTIME_DIR, append_history,
+                                  dumps_json, resolve_history_path, resolve_project, resolve_run, validate_slug)
 
 
 def test_strict_encoding():
@@ -18,8 +21,15 @@ def test_strict_encoding():
 def test_append_only_history(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
+    monkeypatch.delenv("TILELANG_HARNESS_PROJECT", raising=False)
+    monkeypatch.delenv("TILELANG_HARNESS_RUN", raising=False)
     path = resolve_history_path()
-    assert path == Path("history.jsonl")
+    assert resolve_project() == DEFAULT_PROJECT == "_adhoc"
+    assert RUNTIME_DIR == ".tilelang-harness"
+    assert re.fullmatch(rf"\d{{8}}T\d{{6}}Z-p{os.getpid()}", resolve_run())
+    assert path == Path(RUNTIME_DIR, "_adhoc", "runs", resolve_run(), "history.jsonl")
+    assert not path.parent.exists()
+    path.parent.mkdir(parents=True)
     path.write_bytes(b'{"prior": true}\n')
     first = ops.run_verify("cpu", env_only=True)
     prior = path.read_bytes()
@@ -38,8 +48,33 @@ def test_append_only_history(tmp_path, monkeypatch):
     assert a["arguments"] == dict(target="cpu", env_only=True, rtol=1e-3, atol=1e-3)
     assert b["arguments"] == dict(target="cpu", env_only=False, rtol=1e-3, atol=1e-3,
                                   actual=str(tmp_path / "actual"))
+    assert not Path("history.jsonl").exists()
     with pytest.raises(OSError):
         ops.run_verify("cpu", env_only=True, history=tmp_path)
+
+
+def test_history_project_and_run_precedence(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
+    monkeypatch.setenv("TILELANG_HARNESS_PROJECT", "from-env")
+    monkeypatch.setenv("TILELANG_HARNESS_RUN", "run.1")
+    for project, run, subpath in [(None, None, "from-env/runs/run.1"), ("other", None, "other/runs/run.1"),
+                                  ("other", "run_2", "other/runs/run_2")]:
+        path = append_history({}, {}, project=project, run=run)
+        assert path == Path(RUNTIME_DIR, subpath, "history.jsonl")
+        assert len(path.read_text().splitlines()) == 1
+    monkeypatch.setenv("TILELANG_HARNESS_HISTORY", "")
+    monkeypatch.setenv("TILELANG_HARNESS_RUN", "../escape")
+    report = ops.run_verify("cpu", env_only=True)
+    assert not report["ok"] and "invalid run" in report["error"]
+    assert resolve_history_path(None) is None
+    assert resolve_history_path("explicit") == Path("explicit")
+
+
+@pytest.mark.parametrize("value", ["", "../x", "ab..cd", "a/b", ".dot", "-first", "a"*65, "a\n", True, 1])
+def test_invalid_slug(value):
+    with pytest.raises(ValueError, match="invalid slug"):
+        validate_slug(value)
 
 
 @pytest.mark.parametrize("actual,reason,absolute", [("NaN", "non-finite value", None),
@@ -106,7 +141,10 @@ def test_kb_cards(knowledge, tmp_path):
         return ops.run_kb("example", history=None, **kwargs)["result"]
 
     cards = ["core/Intro.md", "example/nested/layout.md"]
-    assert kb() == {"paths": cards, "content": None}
+    assert kb() == {"backend": "local", "paths": cards, "content": None, "items": [
+        {"id": cards[0], "source": "core", "title": "Intro"},
+        {"id": cards[1], "source": "example", "title": "layout"},
+    ]}
     assert kb(query="  INTRO  café")["paths"] == cards[:1]
     assert kb(query="layOUT vEc")["paths"] == cards[1:]
     assert kb(read=cards[1])["content"] == "Vector\nloads"
@@ -131,7 +169,8 @@ def test_kb_cli_flags(knowledge, capsys):
     args = ["kb", "--target", "example", "--no-history"]
     assert main(args + ["--query", "iNTrO layout", "--read", "core/Intro.md"]) == 0
     assert json.loads(capsys.readouterr().out)["result"] == {
-        "paths": ["core/Intro.md"], "content": "Café layout",
+        "backend": "local", "paths": ["core/Intro.md"], "content": "Café layout",
+        "items": [{"id": "core/Intro.md", "source": "core", "title": "Intro"}],
     }
     assert main(args + ["--read", "../private.md"]) == 1
     assert json.loads(capsys.readouterr().out)["error"]

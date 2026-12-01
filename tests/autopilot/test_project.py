@@ -14,6 +14,7 @@ def test_project_lifecycle(tmp_path, module_cli):
     assert created["status"] == "active"
     assert cli("list")["projects"] == [{"id": "demo", "owner": "one", "title": "Demo", "status": "active"}]
     ws = Workspace(tmp_path)
+    assert ws.directory == tmp_path / ".tilelang-harness"
     base = ws.project("demo")
     with pytest.raises(Invalid, match="owner conflict"):
         ws.claim("demo", "two")
@@ -38,6 +39,20 @@ def test_project_lifecycle(tmp_path, module_cli):
     (base / "restore.json").write_text(json.dumps(dict(checkpoint, reviewed_changes=True)))
     assert ws.restore("demo", "two", "restore.json")["status"] == "active"
     assert (base / repo["path"] / "local-edit").read_text() == "keep"
+
+
+def test_legacy_search_and_list(ledger, module_cli):
+    root = ledger.store.root
+    legacy = root / ".workspace"
+    (legacy / "search").mkdir(parents=True)
+    (legacy / "STATE.md").touch()
+    tree = dict(ledger.store.load(), operator="legacy-example")
+    (legacy / "search/tree.json").write_text(json.dumps(tree))
+    listed = json.loads(module_cli("project", "--workspace", str(root), "list").stdout)
+    assert listed["legacy_present"] and len(listed["projects"]) == 1
+    args = ["search", "--workspace", str(root)]
+    assert json.loads(module_cli(*args, "--legacy", "show").stdout)["operator"] == "legacy-example"
+    assert json.loads(module_cli(*args, "--project", "demo", "show").stdout)["operator"] == "operator"
 
 
 def test_metadata_is_bounded():
