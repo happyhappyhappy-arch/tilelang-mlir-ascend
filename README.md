@@ -100,7 +100,7 @@ tl-harness verify --target cpu --actual out.json --expected ref.json --rtol 1e-3
 
 # 2. Query shared + target-specific knowledge cards
 tl-harness kb --target cpu --query "roofline"
-tl-harness kb --target cpu --read "foundations/eval-invariants.md"
+tl-harness kb --target cpu --read "core/foundations/eval-invariants.md"
 
 # 3. Benchmark a zero-arg callable (module:callable)
 tl-harness eval --target cpu --fn my_kernel:run --warmup 3 --repeats 10
@@ -109,7 +109,7 @@ tl-harness eval --target cpu --fn my_kernel:run --warmup 3 --repeats 10
 tl-harness profile --target cpu --fn my_kernel:run
 
 # 5. Compute roofline MFU / BWU and bottleneck classification
-tl-harness roofline --target cpu --device cpu-generic --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
+tl-harness roofline --target cpu --device generic-cpu --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
 ```
 
 **Thin MCP Server**: Start the stdio JSON-RPC 2.0 MCP server to expose the exact same five tools (`tilelang_harness_eval`, `tilelang_harness_profile`, `tilelang_harness_roofline`, `tilelang_harness_verify`, `tilelang_harness_kb`) directly to your agent:

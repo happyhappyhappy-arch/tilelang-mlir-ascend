@@ -91,7 +91,7 @@ tl-harness verify --target cpu --actual out.json --expected ref.json --rtol 1e-3
 
 # 2. 检索共享知识库 + 指定 Target 微架构知识卡
 tl-harness kb --target cpu --query "roofline"
-tl-harness kb --target cpu --read "foundations/eval-invariants.md"
+tl-harness kb --target cpu --read "core/foundations/eval-invariants.md"
 
 # 3. 测速（module:callable 零参入口）
 tl-harness eval --target cpu --fn my_kernel:run --warmup 3 --repeats 10
@@ -100,7 +100,7 @@ tl-harness eval --target cpu --fn my_kernel:run --warmup 3 --repeats 10
 tl-harness profile --target cpu --fn my_kernel:run
 
 # 5. 计算 Roofline MFU / BWU 与瓶颈定性
-tl-harness roofline --target cpu --device cpu-generic --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
+tl-harness roofline --target cpu --device generic-cpu --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
 ```
 
 **Thin MCP 服务**：通过 stdio JSON-RPC 2.0 暴露完全一致的 5 个 MCP 工具（`tilelang_harness_eval`、`tilelang_harness_profile`、`tilelang_harness_roofline`、`tilelang_harness_verify`、`tilelang_harness_kb`）：
