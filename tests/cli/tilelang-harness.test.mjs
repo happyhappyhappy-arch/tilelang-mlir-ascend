@@ -520,11 +520,13 @@ test('seamlessly upgrades legacy installation@1 manifest and tolerates CRLF in A
   });
 });
 
-test('uninstall removes only managed files and Harness block, preserving user data and .workspace/', () => {
-  withTempDir((tmp) => {
+test('uninstall removes only managed files and Harness block, preserving user data, .tilelang-harness/, and legacy .workspace/', async () => {
+  await withTempDir(async (tmp) => {
     const workspace = path.join(tmp, 'workspace');
     fs.mkdirSync(workspace);
     fs.writeFileSync(path.join(workspace, 'CLAUDE.md'), '# Project Rules\nKeep this section.\n', 'utf8');
+    fs.mkdirSync(path.join(workspace, '.tilelang-harness/my-op/runs/run-1'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.tilelang-harness/my-op/runs/run-1/history.jsonl'), '{"ok":true}\n', 'utf8');
     fs.mkdirSync(path.join(workspace, '.workspace/my-op'), { recursive: true });
     fs.writeFileSync(path.join(workspace, '.workspace/my-op/STATE.md'), 'active work', 'utf8');
 
@@ -532,7 +534,10 @@ test('uninstall removes only managed files and Harness block, preserving user da
     const extraUserFile = path.join(workspace, '.claude/skills/tilelang-optimize/my-notes.md');
     fs.writeFileSync(extraUserFile, 'custom notes', 'utf8');
 
-    // Dry-run makes no changes.
+    // Dry-run makes no changes and reports .tilelang-harness/ preservation.
+    const dryCli = await runCliInProcess(['uninstall', '--local', '--dir', workspace, '--host', 'claude-code', '--dry-run']);
+    assert.equal(dryCli.code, 0, dryCli.stderr);
+    assert.match(dryCli.stdout, /\.tilelang-harness\/ preserved\./);
     const dry = uninstallWorkspace({ workspace, host: HOSTS['claude-code'], dryRun: true });
     assert.equal(dry.status, 'dry_run');
     assert.equal(dry.files_to_remove.length, CORE_SKILL_NAMES.length);
@@ -549,14 +554,19 @@ test('uninstall removes only managed files and Harness block, preserving user da
     );
     fs.writeFileSync(managedSkill, originalSkill);
 
-    // Clean uninstall succeeds.
-    const res = uninstallWorkspace({ workspace, host: HOSTS['claude-code'] });
-    assert.equal(res.status, 'uninstalled');
+    // Clean uninstall via CLI succeeds and states .tilelang-harness/ preserved.
+    const resCli = await runCliInProcess(['uninstall', '--local', '--dir', workspace, '--host', 'claude-code']);
+    assert.equal(resCli.code, 0, resCli.stderr);
+    assert.match(resCli.stdout, /\.tilelang-harness\/ preserved\./);
     assert.equal(fs.existsSync(managedSkill), false);
     assert.equal(fs.existsSync(path.join(workspace, '.claude/.harness/manifest.json')), false);
-    // Preserved: extra user file, user CLAUDE.md section, and .workspace/.
+    // Preserved: extra user file, user CLAUDE.md section, .tilelang-harness/, and legacy .workspace/.
     assert.equal(fs.readFileSync(extraUserFile, 'utf8'), 'custom notes');
     assert.equal(fs.readFileSync(path.join(workspace, 'CLAUDE.md'), 'utf8'), '# Project Rules\nKeep this section.\n');
+    assert.equal(
+      fs.readFileSync(path.join(workspace, '.tilelang-harness/my-op/runs/run-1/history.jsonl'), 'utf8'),
+      '{"ok":true}\n',
+    );
     assert.equal(fs.readFileSync(path.join(workspace, '.workspace/my-op/STATE.md'), 'utf8'), 'active work');
   });
 
@@ -784,33 +794,42 @@ test('local install does not mutate .gitignore and doctor handles normal repo an
 
     const initMain = await runCliInProcess(['init', '--local', '--dir', repo, '--host', 'codex']);
     assert.equal(initMain.code, 0, initMain.stderr);
+    assert.match(initMain.stdout, /\.tilelang-harness\//);
     const initWt = await runCliInProcess(['init', '--local', '--dir', worktree, '--host', 'codex']);
     assert.equal(initWt.code, 0, initWt.stderr);
     assert.equal(fs.existsSync(path.join(repo, '.gitignore')), false);
     assert.equal(fs.existsSync(path.join(worktree, '.gitignore')), false);
 
-    // Create .workspace/ in both main checkout and linked worktree without ignoring it.
+    // Create .tilelang-harness/ and legacy .workspace/ in both main checkout and linked worktree without ignoring them.
+    fs.mkdirSync(path.join(repo, '.tilelang-harness/_adhoc/runs'), { recursive: true });
+    fs.mkdirSync(path.join(worktree, '.tilelang-harness/_adhoc/runs'), { recursive: true });
     fs.mkdirSync(path.join(repo, '.workspace/demo'), { recursive: true });
     fs.mkdirSync(path.join(worktree, '.workspace/demo'), { recursive: true });
 
     const wtWarnDoc = await runCliInProcess(['doctor', '--local', '--dir', worktree, '--json']);
     assert.equal(wtWarnDoc.code, 0, wtWarnDoc.stderr);
     const wtWarnReport = JSON.parse(wtWarnDoc.stdout);
+    assert.equal(wtWarnReport.runtime_git_ignore.is_git_repo, true);
+    assert.equal(wtWarnReport.runtime_git_ignore.has_dir, true);
+    assert.equal(wtWarnReport.runtime_git_ignore.ignored, false);
     assert.equal(wtWarnReport.workspace_git_ignore.is_git_repo, true);
     assert.equal(wtWarnReport.workspace_git_ignore.ignored, false);
-    const excludePath = wtWarnReport.workspace_git_ignore.exclude_path;
+    const excludePath = wtWarnReport.runtime_git_ignore.exclude_path;
     assert.ok(excludePath && excludePath.endsWith(path.join('info', 'exclude')));
     assert.equal(fs.realpathSync(excludePath), fs.realpathSync(path.join(repo, '.git', 'info', 'exclude')));
-    assert.ok(wtWarnReport.warnings.some((w) => w.includes(excludePath)));
+    assert.ok(wtWarnReport.warnings.some((w) => w.includes('.tilelang-harness/') && w.includes(excludePath)));
+    assert.ok(wtWarnReport.warnings.some((w) => w.includes('.workspace/') && w.includes(excludePath)));
 
-    // Append .workspace/ to the resolved common info/exclude -> both main checkout and linked worktree are now ignored!
-    fs.appendFileSync(excludePath, '\n.workspace/\n', 'utf8');
+    // Append .tilelang-harness/ and .workspace/ to common info/exclude -> both main checkout and linked worktree are clean!
+    fs.appendFileSync(excludePath, '\n.tilelang-harness/\n.workspace/\n', 'utf8');
 
     for (const dir of [repo, worktree]) {
       const cleanDoc = await runCliInProcess(['doctor', '--local', '--dir', dir, '--json']);
       assert.equal(cleanDoc.code, 0, cleanDoc.stderr);
       const cleanReport = JSON.parse(cleanDoc.stdout);
+      assert.equal(cleanReport.runtime_git_ignore.ignored, true);
       assert.equal(cleanReport.workspace_git_ignore.ignored, true);
+      assert.equal(cleanReport.warnings.some((w) => w.includes('.tilelang-harness/')), false);
       assert.equal(cleanReport.warnings.some((w) => w.includes('.workspace/')), false);
       assert.equal(fs.existsSync(path.join(dir, '.gitignore')), false);
     }

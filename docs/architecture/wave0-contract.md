@@ -4,13 +4,13 @@
 
 | Layer | Responsibility | Allowed Dependencies |
 | --- | --- | --- |
-| 0 · Core toolkit | Deterministic `eval`, `profile`, `roofline`, `verify`, `kb` (CLI + Thin MCP) and automatic `history.jsonl` logging | Python >= 3.10 stdlib + public target SPI |
+| 0 · Core toolkit | Deterministic `eval`, `profile`, `roofline`, `verify`, `kb` (CLI + Thin MCP) and isolated `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` logging | Python >= 3.10 stdlib + public target SPI |
 | 1 · Ultra-thin skill | 1–2 principle-driven skills (~40–60 lines) installed via `npx tilelang-harness` | Layer 0 CLI/MCP signatures & JSON schemas |
-| 2 · Optional autopilot | Opt-in orchestration (`projectctl`, `search@2`, `scheduler`, `control`) under `python/tilelang_harness/autopilot/` | Layer 0 public operations |
+| 2 · Optional autopilot | Opt-in orchestration (`projectctl`, `search@2`, `scheduler`, `control`) under `python/tilelang_harness/autopilot/` sharing `.tilelang-harness/<project>/` | Layer 0 public operations |
 
 **Hard boundaries:**
 - Layer 0 MUST NEVER import Layer 2 or any vendor target (`ascend`, `cann`, `torch_npu`, `aicpu`, `msprof` = 0 hits in `python/tilelang_harness/`).
-- No `.workspace/` directory or mandatory Markdown forms are required to use Layer 0.
+- No upfront `project.json`, `.workspace/` directory, or mandatory Markdown forms are required to use Layer 0; runtime outputs are auto-created lazily under `.tilelang-harness/<project>/` (Layer 2 keeps `--legacy` read support for `.workspace/`).
 - Only `spi.load_target()` loads an explicitly selected adapter; filesystem discovery reads `target.json` without executing adapter code.
 - Layer 2 is strictly opt-in; all 5 Layer 0 operations must run cleanly when `autopilot/` is absent or unused.
 
@@ -32,7 +32,7 @@ Wave 0 SPI (`python/tilelang_harness/spi/`), `targets/cpu/`, `targets/_template/
 
 Python Layer 0 CLI entry point is `tl-harness` (and `python -m tilelang_harness`), avoiding `$PATH` collision with the Node `npx tilelang-harness` installer. Each CLI flag maps to the same `snake_case` MCP argument (`-` -> `_`); file paths travel as strings.
 
-Every command requires `--target NAME` and automatically appends to `./history.jsonl` by default (overridable via `--history PATH` or `TILELANG_HARNESS_HISTORY`; disable with `--no-history` / MCP `history: null`). `--fn` is an importable `module:callable` taking zero arguments.
+Every command requires `--target NAME`, accepts optional `--project SLUG` (env `TILELANG_HARNESS_PROJECT`, default `_adhoc`) and `--run SLUG` (env `TILELANG_HARNESS_RUN`, default per-process ID e.g. `YYYYMMDDTHHMMSSZ-p<pid>`), and appends by default to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (overridable via `--history PATH` or `TILELANG_HARNESS_HISTORY`; disable with `--no-history` / MCP `history: null`). `--fn` is an importable `module:callable` taking zero arguments.
 
 | CLI Syntax (`tl-harness <verb> ...`) | MCP Tool | Canonical `result` Payload |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ Every command requires `--target NAME` and automatically appends to `./history.j
 | `profile --target NAME --fn REF [--output-dir DIR]` | `tilelang_harness_profile` | Backend profile report dict (e.g. `{"backend":"cpu","top_functions":[...]}`) |
 | `roofline --target NAME --device ID --ops N --bytes-moved N --duration-ms MS [--dtype fp32] [--engine default]` | `tilelang_harness_roofline` | `{"device":...,"dtype":...,"engine":...,"arithmetic_intensity":...,"achieved_gflops":...,"achieved_gbps":...,"mfu_percent":...,"bwu_percent":...,"bottleneck":"compute"\|"memory","nominal":bool}` |
 | `verify --target NAME (--actual PATH --expected PATH [--rtol 1e-3] [--atol 1e-3] \| --env-only)` | `tilelang_harness_verify` | Output check: `{"ok":bool,"max_abs_err":...,"max_rel_err":...,"checked_elements":N,"rtol":...,"atol":...,"reason":str\|null}` (or env check dict for `--env-only`) |
-| `kb --target NAME [--query TEXT] [--read REL_PATH]` | `tilelang_harness_kb` | `{"paths":["relative/card.md"],"content":str\|null}` |
+| `kb --target NAME [--query TEXT] [--read CARD_ID] [--distill JSON_OR_@FILE] [--kb-backend SPEC] [--limit N]` | `tilelang_harness_kb` | Retrieval: `{"backend":str,"paths":[...],"items":[...],"content":str\|null}` · Distill: `{"backend":str,"distilled":{...}}` (default `local` writes to `.tilelang-harness/<project>/kb-distilled/<target or core>/`) |
 
 All 5 CLI commands and MCP tools emit the exact same single JSON envelope:
 
@@ -72,7 +72,7 @@ Directories starting with `_` (such as `targets/_template/`) are ignored by disc
 
 ## 5. Append-Only History (`tilelang-harness/history@1`)
 
-UTF-8 JSON Lines (`history.jsonl`). Append one record per completed invocation (including failures) unless disabled:
+UTF-8 JSON Lines written lazily to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` by default (preventing multi-operator and parallel-agent collisions without requiring upfront `init` or `project.json`). Append one record per completed invocation (including failures) unless disabled:
 
 ```json
 {"schema":"tilelang-harness/history@1","timestamp":"2026-01-01T00:00:00Z","arguments":{"target":"cpu"},"response":{"operation":"kb","target":"cpu","ok":true,"result":{"paths":[],"content":null},"error":null}}

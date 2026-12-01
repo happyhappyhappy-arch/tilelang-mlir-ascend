@@ -37,7 +37,7 @@ Commands:
   resume      Resume an interrupted upgrade or rollback transaction
   rollback    Roll back a completed or interrupted upgrade transaction
   adopt       Record manifest ownership for an exact legacy installation
-  uninstall   Remove managed Harness files (preserves user files & .workspace/)
+  uninstall   Remove managed Harness files (preserves user files & .tilelang-harness/)
   hosts       List supported coding agent hosts and global/local paths
 
 Common Options:
@@ -447,9 +447,10 @@ export async function main(
         if (!flags.check) {
           streams.stdout.write('\nNext steps:\n');
           streams.stdout.write('  • Open any kernel repository and start with $tilelang-optimize (or run `tl-harness --help`)\n');
+          streams.stdout.write('  • Exclude ".tilelang-harness/" in .git/info/exclude (or .gitignore) to keep local runs and distilled KB untracked\n');
           streams.stdout.write('  • Run "tilelang-harness targets" to see active and placeholder backends\n');
           if (flags.withAutopilot) {
-            streams.stdout.write('  • For Layer 2 bulk pipelines, use $harness-new-project / $harness-onboard (keeps state in .workspace/)\n');
+            streams.stdout.write('  • For Layer 2 bulk pipelines, use $harness-new-project / $harness-onboard (shares .tilelang-harness/<project>/)\n');
           }
           streams.stdout.write('  • Run "tilelang-harness doctor" to verify your setup\n');
         }
@@ -561,11 +562,11 @@ export async function main(
         printJson(result, streams.stdout);
       } else if (flags.dryRun) {
         streams.stdout.write(
-          `[dry-run] Would remove ${result.files_to_remove.length} managed files (${result.scope}) for ${result.host} (${result.instruction_file}: ${result.instruction_action}); .workspace/ preserved.\n`,
+          `[dry-run] Would remove ${result.files_to_remove.length} managed files (${result.scope}) for ${result.host} (${result.instruction_file}: ${result.instruction_action}); .tilelang-harness/ preserved.\n`,
         );
       } else {
         streams.stdout.write(
-          `Uninstalled ${result.removed_files} managed files (${result.scope}) for ${result.host} (${result.instruction_file}: ${result.instruction_action}); .workspace/ preserved.\n`,
+          `Uninstalled ${result.removed_files} managed files (${result.scope}) for ${result.host} (${result.instruction_file}: ${result.instruction_action}); .tilelang-harness/ preserved.\n`,
         );
       }
       return 0;

@@ -5,7 +5,7 @@ description: Principle-driven TileLang kernel optimization loop backed by the fi
 
 # TileLang Optimize
 
-Optimize kernels through falsifiable experiments, not guesswork. Keep changes small, verify correctness before timing, and let hardware measurements drive every edit. No `.workspace/` directory or ceremony forms are required—`tl-harness` automatically logs every run to `./history.jsonl`.
+Optimize kernels through falsifiable experiments, not guesswork. Keep changes small, verify correctness before timing, and let hardware measurements drive every edit. No upfront `project.json` or `.workspace/` ceremony is required—`tl-harness` automatically isolates logs under `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`.
 
 ## Tool Primitives (CLI & Thin MCP)
 
@@ -19,7 +19,7 @@ Every command requires `--target <name>` and returns one JSON envelope `{"operat
 | Verify | `verify --target T (--actual P --expected P [--rtol 1e-3] [--atol 1e-3] \| --env-only)` | `tilelang_harness_verify` |
 | Knowledge | `kb --target T [--query TEXT] [--read CARD_ID] [--distill JSON_OR_@FILE] [--kb-backend SPEC] [--limit N]` | `tilelang_harness_kb` |
 
-Override history logging with `--history PATH` (or `TILELANG_HARNESS_HISTORY`), or disable it with `--no-history` (MCP `history: null`).
+Scope runs with `--project SLUG` (`TILELANG_HARNESS_PROJECT`, default `_adhoc`) and `--run SLUG` (`TILELANG_HARNESS_RUN`, default per-process ID); override history with `--history PATH` (`TILELANG_HARNESS_HISTORY`) or disable it with `--no-history` (MCP `history: null`).
 
 `kb` is a pluggable retrieval & distillation backend (`--kb-backend` or `TILELANG_HARNESS_KB_BACKEND`): `local` (default Markdown store), `pkg.mod:factory` / `path/to/plugin.py:factory` (custom RAG/vector DB/wiki), or `none` when using an external RAG/Wiki MCP server (see `docs/custom-kb.md`).
 

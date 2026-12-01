@@ -20,7 +20,7 @@ Every `tl-harness kb` CLI call and `tilelang_harness_kb` MCP call resolves its b
   - Shared target-agnostic cards in `knowledge/` (namespaced `core/...`)
   - Active target cards in `targets/<target>/<knowledge_dir>/` (namespaced `<target>/...`, without executing target adapter code)
   - Optional extra directories from `TILELANG_HARNESS_KB_DIRS` (OS path-separator / `:`-separated, namespaced `extra/<idx>/...`)
-- **Distillation (`distill`)** writes a YAML-frontmatter Markdown card to `entry["output_dir"]`, then `TILELANG_HARNESS_KB_DISTILL_DIR`, or finally `./.tilelang-harness/kb-distilled/<target or core>/`. Repo-tracked `knowledge/` is never mutated unless `output_dir` explicitly points there.
+- **Distillation (`distill`)** writes a YAML-frontmatter Markdown card to `entry["output_dir"]`, then `TILELANG_HARNESS_KB_DISTILL_DIR`, or finally `./.tilelang-harness/<project>/kb-distilled/<target or core>/` (where `<project>` comes from `--project` / `TILELANG_HARNESS_PROJECT`, default `_adhoc`). Repo-tracked `knowledge/` is never mutated unless `output_dir` explicitly points there.
 
 ```bash
 # Search and read cards
@@ -130,6 +130,8 @@ When disabled (`none`):
 | `--distill JSON_OR_@FILE` | `distill` (JSON object) | Distill a new entry into the active backend (mutually exclusive with `read`) |
 | `--kb-backend SPEC` | `kb_backend` | `local`, `none`, `pkg.mod:factory`, `path/to/plugin.py:factory`, or entry-point name |
 | `--limit N` | `limit` (integer) | Maximum search results returned (default `20`) |
+| `--project SLUG` | `project` | Runtime project namespace under `.tilelang-harness/<project>/` (env `TILELANG_HARNESS_PROJECT`, default `_adhoc`) |
+| `--run SLUG` | `run` | Per-run directory under `.tilelang-harness/<project>/runs/<run-id>/` (env `TILELANG_HARNESS_RUN`, default per-process ID) |
 
 **Canonical result envelopes**:
 - Retrieval: `{"backend": "<name>", "paths": ["<id>", ...], "items": [{"id", "source", "title"}, ...], "content": "<text>" | null}`

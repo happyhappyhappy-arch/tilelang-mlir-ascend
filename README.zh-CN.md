@@ -24,11 +24,11 @@ Layer 2 · 可选 Autopilot       python/tilelang_harness/autopilot/ + harness-*
 Layer 1 · 极薄技能             tilelang-optimize + tilelang-distill（通过 npx 安装）
           └─ ~40 行原则驱动技能，适配 Codex、Claude Code、Antigravity 与通用 .agent。
 Layer 0 · 核心工具链           tl-harness CLI + Thin MCP（eval / profile / roofline / verify / kb）
-          └─ 纯 Python >= 3.10 标准库，无需 .workspace/ 目录，自动记录 history.jsonl。
+          └─ 纯 Python >= 3.10 标准库，无需预建 project.json，按 .tilelang-harness/<project>/runs/<run-id>/history.jsonl 自动隔离日志。
           └─ 可插拔 Target SPI（targets/<name>/target.json）+ 可插拔知识库（tilelang_harness.kb）
 ```
 
-- **默认零仪式感**：在任意算子仓库直接运行 `tl-harness`，不强求 `.workspace/` 或 Markdown 表单；每次调用输出统一 JSON 信封并自动追加至 `./history.jsonl`。
+- **默认零仪式感**：在任意算子仓库直接运行 `tl-harness`，无需预建 `project.json`、`.workspace/` 或 Markdown 表单；每次调用输出统一 JSON 信封并按需懒创建写入 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`，多算子与多 Agent 并行零冲突。
 - **工具强制防呆铁律**：精度先于计时、`NaN` 哨兵输出校验、同批 AB/BA 配对测速、Roofline MFU/BWU 定界与独立适配器隔离。
 - **核心层零厂商耦合**：Layer 0（`python/tilelang_harness/`）不含任何厂商 SDK 或硬件假设；所有硬件峰值表、profiler 解析器与微架构经验卡都收敛在 `targets/<name>/` 内。
 
@@ -82,7 +82,7 @@ npx github:tile-ai/tilelang-harness doctor
 pip install -e .
 ```
 
-五个原语共享统一 JSON 信封 `{"operation","target","ok","result","error"}`，默认自动追加到 `./history.jsonl`（可用 `--history PATH` 覆盖，或 `--no-history` 关闭）：
+五个原语共享统一 JSON 信封 `{"operation","target","ok","result","error"}`，默认自动隔离写入 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`（`--project` / `TILELANG_HARNESS_PROJECT` 默认 `_adhoc`；`--run` / `TILELANG_HARNESS_RUN` 默认按进程生成唯一 ID；可用 `--history PATH` 覆盖，或 `--no-history` 关闭）：
 
 ```bash
 # 1. 环境检查 / 精度核对
@@ -120,7 +120,7 @@ tl-harness mcp
 
 知识检索与经验沉淀通过极简 `KnowledgeBackend` 协议（`python/tilelang_harness/kb/protocol.py`）与存储解耦，不绑定内置 Markdown。可通过 `--kb-backend`、MCP `kb_backend` 或环境变量 `TILELANG_HARNESS_KB_BACKEND` 切换后端：
 
-- **`local`（默认）**：零依赖扫描共享 `knowledge/`（`core/...`）、当前 Target 的 `targets/<target>/knowledge/`（`<target>/...`）及可选 `TILELANG_HARNESS_KB_DIRS`。`kb --distill` 将带 YAML frontmatter 的 Markdown 卡片写入 `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/kb-distilled/<target>/`，默认不改动仓库内置知识目录。
+- **`local`（默认）**：零依赖扫描共享 `knowledge/`（`core/...`）、当前 Target 的 `targets/<target>/knowledge/`（`<target>/...`）及可选 `TILELANG_HARNESS_KB_DIRS`。`kb --distill` 将带 YAML frontmatter 的 Markdown 卡片写入 `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `.tilelang-harness/<project>/kb-distilled/<target or core>/`，默认不改动仓库内置知识目录。
 - **自定义 RAG / 向量数据库 / Wiki**：指向 `pkg.mod:factory`、`path/to/plugin.py:factory` 或 `tilelang_harness.kb_backends` entry point，只需实现 `search` / `read` / `distill` 三个方法。
 - **`none`**：当 Agent 已接入外部 RAG 或 Wiki MCP 服务时，优雅关闭内置知识库避免双源冲突。
 
@@ -135,7 +135,7 @@ tl-harness mcp
 
 ## 可选 Layer 2 Autopilot
 
-如需面向大量算子运行无人值守的批量生成流水线（多项目隔离、`search@2` 搜索树、预算与调度控制），可在安装时加上 `--with-autopilot` 或调用 `python -m tilelang_harness.autopilot`。Layer 0 永远不依赖 Layer 2。
+如需面向大量算子运行无人值守的批量生成流水线（多项目隔离、`search@2` 搜索树、预算与调度控制），可在安装时加上 `--with-autopilot` 或调用 `python -m tilelang_harness.autopilot`。Layer 2 与 Layer 0 共享统一的 `.tilelang-harness/<project>/` 运行目录（保留 `--legacy` 读取旧 `.workspace/`），而 Layer 0 永远不依赖 Layer 2 且无需预建 `project.json`。
 
 ---
 

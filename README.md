@@ -24,11 +24,11 @@ Layer 2 · Optional Autopilot   python/tilelang_harness/autopilot/ + harness-* s
 Layer 1 · Ultra-Thin Skills    tilelang-optimize + tilelang-distill (installed via npx)
           └─ ~40-line principle-driven skills for Codex, Claude Code, Antigravity, and .agent.
 Layer 0 · Core Toolkit         tl-harness CLI + Thin MCP (eval, profile, roofline, verify, kb)
-          └─ Pure Python >= 3.10 stdlib, zero .workspace/ ceremony, automatic history.jsonl logging.
+          └─ Pure Python >= 3.10 stdlib, zero upfront project.json ceremony, isolated .tilelang-harness/<project>/runs/<run-id>/history.jsonl.
           └─ Pluggable Target SPI (targets/<name>/target.json) + Pluggable KB (tilelang_harness.kb)
 ```
 
-- **Zero ceremony by default**: Run `tl-harness` in any repository with no `.workspace/` folder and no mandatory Markdown forms. Every invocation emits one canonical JSON envelope and appends to `./history.jsonl`.
+- **Zero ceremony by default**: Run `tl-harness` in any repository with no upfront `project.json`, `.workspace/`, or mandatory Markdown forms. Every invocation emits one canonical JSON envelope and lazily logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` so multiple operators and parallel agents never collide.
 - **Hard physical invariants enforced by tools**: Correctness before timing, `NaN`-prefilled output checks, paired AB/BA benchmarking, roofline MFU/BWU grounding, and isolated target adapters.
 - **Zero vendor leakage in Core**: Layer 0 (`python/tilelang_harness/`) contains zero vendor SDK imports or hardware assumptions. All device-specific code, peak catalogs, profilers, and micro-architecture cards live inside `targets/<name>/`.
 
@@ -91,7 +91,7 @@ Requires Python >= 3.10 (zero third-party core dependencies):
 pip install -e .
 ```
 
-All five primitives share one canonical JSON envelope `{"operation","target","ok","result","error"}` and log automatically to `./history.jsonl` (override with `--history PATH` or disable with `--no-history`):
+All five primitives share one canonical JSON envelope `{"operation","target","ok","result","error"}` and log automatically to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (`--project` / `TILELANG_HARNESS_PROJECT` defaults to `_adhoc`; `--run` / `TILELANG_HARNESS_RUN` defaults to a per-process ID; override with `--history PATH` or disable with `--no-history`):
 
 ```bash
 # 1. Check environment or verify kernel output against an independent reference
@@ -129,7 +129,7 @@ tl-harness mcp
 
 Knowledge retrieval and distillation are **swappable behind a minimal `KnowledgeBackend` protocol** (`python/tilelang_harness/kb/protocol.py`)—never a rigid Markdown lock-in. Select a backend via `--kb-backend`, MCP `kb_backend`, or `TILELANG_HARNESS_KB_BACKEND`:
 
-- **`local` (default)**: Zero-dependency Markdown scanner over `knowledge/` (`core/...`), active target `targets/<target>/knowledge/` (`<target>/...`), and optional `TILELANG_HARNESS_KB_DIRS`. `kb --distill` writes frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/kb-distilled/<target>/` without mutating repo-tracked files.
+- **`local` (default)**: Zero-dependency Markdown scanner over `knowledge/` (`core/...`), active target `targets/<target>/knowledge/` (`<target>/...`), and optional `TILELANG_HARNESS_KB_DIRS`. `kb --distill` writes frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `.tilelang-harness/<project>/kb-distilled/<target or core>/` without mutating repo-tracked files.
 - **Custom RAG / vector DB / wiki**: Point to `pkg.mod:factory`, `path/to/plugin.py:factory`, or a `tilelang_harness.kb_backends` entry point implementing `search`, `read`, and `distill`.
 - **`none`**: Cleanly disables the built-in KB when your agent already uses an external RAG or Wiki MCP server.
 
@@ -149,7 +149,7 @@ After a verified optimization session, invoke `$tilelang-distill` (or `tl-harnes
 
 ## Optional Layer 2 Autopilot
 
-For large-scale, unattended multi-operator generation pipelines (e.g., coordinating many smaller models across structured projects, search trees, and budget controls), install with `--with-autopilot` or use `python -m tilelang_harness.autopilot`. Layer 0 never imports Layer 2 and remains usable standalone.
+For large-scale, unattended multi-operator generation pipelines (e.g., coordinating many smaller models across structured projects, search trees, and budget controls), install with `--with-autopilot` or use `python -m tilelang_harness.autopilot`. Layer 2 shares the same `.tilelang-harness/<project>/` runtime root (keeping `--legacy` read support for `.workspace/`), while Layer 0 never imports Layer 2 and requires no upfront `project.json`.
 
 ---
 

@@ -1117,15 +1117,16 @@ function detectPython() {
   return { available: false, command: null, version: null, supported: false };
 }
 
-function checkWorkspaceGitIgnore(dir) {
-  const hasWorkspaceDir = fs.existsSync(path.join(dir, '.workspace'));
+function checkDirGitIgnore(dir, dirName) {
+  const hasDir = fs.existsSync(path.join(dir, dirName));
+  const slashName = `${dirName}/`;
   const insideRes = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
     cwd: dir,
     encoding: 'utf8',
     timeout: 5000,
   });
   if (!insideRes.error && insideRes.status === 0 && insideRes.stdout.trim() === 'true') {
-    const ignoreRes = spawnSync('git', ['check-ignore', '-q', '--', '.workspace/'], {
+    const ignoreRes = spawnSync('git', ['check-ignore', '-q', '--', slashName], {
       cwd: dir,
       encoding: 'utf8',
       timeout: 5000,
@@ -1151,7 +1152,7 @@ function checkWorkspaceGitIgnore(dir) {
     }
     return {
       is_git_repo: true,
-      has_workspace_dir: hasWorkspaceDir,
+      has_dir: hasDir,
       ignored,
       exclude_path: excludePath,
     };
@@ -1160,23 +1161,33 @@ function checkWorkspaceGitIgnore(dir) {
   // Fallback when git CLI is unavailable or directory is a non-git checkout.
   const gitDir = path.join(dir, '.git');
   const isGitRepo = fs.existsSync(gitDir);
-  const containsWorkspaceRule = (filePath) => {
+  const containsDirRule = (filePath) => {
     if (!fs.existsSync(filePath)) return false;
     const lines = normalizeEol(fs.readFileSync(filePath, 'utf8')).split('\n').map((l) => l.trim());
-    return lines.includes('.workspace/') || lines.includes('.workspace');
+    return lines.includes(slashName) || lines.includes(dirName);
   };
-  const inGitignore = containsWorkspaceRule(path.join(dir, '.gitignore'));
+  const inGitignore = containsDirRule(path.join(dir, '.gitignore'));
   let excludePath = null;
   let inInfoExclude = false;
   if (isGitRepo && fs.statSync(gitDir).isDirectory()) {
     excludePath = path.join(gitDir, 'info', 'exclude');
-    inInfoExclude = containsWorkspaceRule(excludePath);
+    inInfoExclude = containsDirRule(excludePath);
   }
   return {
     is_git_repo: isGitRepo,
-    has_workspace_dir: hasWorkspaceDir,
+    has_dir: hasDir,
     ignored: inGitignore || inInfoExclude,
     exclude_path: excludePath,
+  };
+}
+
+function checkWorkspaceGitIgnore(dir) {
+  const res = checkDirGitIgnore(dir, '.workspace');
+  return {
+    is_git_repo: res.is_git_repo,
+    has_workspace_dir: res.has_dir,
+    ignored: res.ignored,
+    exclude_path: res.exclude_path,
   };
 }
 
@@ -1379,6 +1390,16 @@ export function doctorWorkspace({
   const localRoot = scopesToCheck.includes('local') ? resolveDirectory(workspace, 'target directory') : null;
   const globalRoot = scopesToCheck.includes('global') ? resolveDirectory(homeDir, 'home directory') : null;
 
+  const gitRuntimeIgnore = localRoot ? checkDirGitIgnore(localRoot, '.tilelang-harness') : null;
+  if (gitRuntimeIgnore && gitRuntimeIgnore.is_git_repo && gitRuntimeIgnore.has_dir && !gitRuntimeIgnore.ignored) {
+    const excludeTarget = gitRuntimeIgnore.exclude_path
+      ? `"${gitRuntimeIgnore.exclude_path}"`
+      : '"$(git rev-parse --path-format=absolute --git-path info/exclude)"';
+    warnings.push(
+      `.tilelang-harness/ exists in this Git repo but is not ignored; run 'echo ".tilelang-harness/" >> ${excludeTarget}' (or add to .gitignore for team-wide use)`,
+    );
+  }
+
   const gitWorkspaceIgnore = localRoot ? checkWorkspaceGitIgnore(localRoot) : null;
   if (gitWorkspaceIgnore && gitWorkspaceIgnore.is_git_repo && gitWorkspaceIgnore.has_workspace_dir && !gitWorkspaceIgnore.ignored) {
     const excludeTarget = gitWorkspaceIgnore.exclude_path
@@ -1431,6 +1452,7 @@ export function doctorWorkspace({
       node: process.versions.node,
       python,
     },
+    runtime_git_ignore: gitRuntimeIgnore,
     workspace_git_ignore: gitWorkspaceIgnore,
     installations,
     issues,

@@ -11,7 +11,7 @@ Distill durable, reusable engineering knowledge after a verified optimization se
 
 Distill via `tl-harness kb --target <target> --distill <json-or-@file>` (or MCP `tilelang_harness_kb` with `distill`). Backend selection follows `--kb-backend` → `TILELANG_HARNESS_KB_BACKEND` → `local` (see `docs/custom-kb.md`):
 
-- **`local` (default)**: Writes YAML-frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/kb-distilled/<target>/` without mutating repo-tracked `knowledge/`. When upstreaming cards into the repository, use `knowledge/templates/` (`pattern-card.md`, `falsified-card.md`, `family-playbook.md`) under `knowledge/` (target-agnostic) or `targets/<target>/knowledge/` (hardware-specific).
+- **`local` (default)**: Writes YAML-frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/<project>/kb-distilled/<target or core>/` (`--project` / `TILELANG_HARNESS_PROJECT`, default `_adhoc`) without mutating repo-tracked `knowledge/`. When upstreaming cards into the repository, use `knowledge/templates/` (`pattern-card.md`, `falsified-card.md`, `family-playbook.md`) under `knowledge/` (target-agnostic) or `targets/<target>/knowledge/` (hardware-specific).
 - **Custom backend (`pkg.mod:factory` or `path/to/plugin.py:factory`)**: Calls `KnowledgeBackend.distill(entry, target=...)` to ingest directly into your RAG, vector DB, or team wiki.
 - **`none`**: Built-in KB is disabled—write distilled entries directly to your external RAG/Wiki MCP server instead.
 
