@@ -175,6 +175,8 @@ export function normalizeEol(text) {
 }
 
 export const EXTRA_MANAGED_SKILL_NAMES = Object.freeze([
+  'tilelang-optimize',
+  'tilelang-distill',
   'ascend950-simulation',
   'ascend950-device-profiling',
   'tilelang-ascend-generation',

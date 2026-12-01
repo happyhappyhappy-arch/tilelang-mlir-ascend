@@ -1,0 +1,66 @@
+# Adding a Hardware Target (1-PR Guide)
+
+TileLang Harness discovers hardware backends purely from `targets/<slug>/target.json` without touching `python/tilelang_harness/`. You can contribute a new target (such as `cuda` or `rocm`, or a custom accelerator) in a single self-contained pull request.
+
+## 1. Scaffold from `targets/_template/`
+
+Copy `targets/_template/` to `targets/<slug>/` (or fill in an existing placeholder slot such as `targets/cuda/` or `targets/rocm/`):
+
+```bash
+cp -r targets/_template targets/<slug>
+```
+
+> Directories starting with `_` (like `_template`) are ignored by target discovery.
+
+## 2. Configure `targets/<slug>/target.json`
+
+Use schema `tilelang-harness/target@1` (unknown or duplicate keys are rejected):
+
+```json
+{
+  "schema": "tilelang-harness/target@1",
+  "name": "<slug>",
+  "display_name": "Readable Target Name",
+  "status": "active",
+  "adapter": "adapter.py:create_plugin",
+  "capabilities": ["measure", "profile", "roofline", "verify", "knowledge"],
+  "hardware_catalog": "hardware",
+  "knowledge_dir": "knowledge",
+  "description": "Concise one-line description of this backend"
+}
+```
+
+- List only the capabilities your adapter actually implements (subset of `measure`, `profile`, `roofline`, `verify`, `knowledge`).
+- Keep `"status": "placeholder"` and `"adapter": null` while a target is still a stub—never claim `"active"` with fake parsers or unverified hardware peak numbers.
+
+## 3. Implement the SPI in `targets/<slug>/adapter.py`
+
+Implement `create_plugin(manifest: TargetManifest)` returning a `TargetPlugin` matching `python/tilelang_harness/spi/protocols.py`:
+
+| Protocol | Required Methods | Notes |
+| --- | --- | --- |
+| `MeasurementBackend` | `measure(fn, *, warmup=3, repeats=10, **options)`, `synchronize()` | Return canonical timing payload (`backend`, `unit`, `warmup`, `repeats`, `samples_ms`, `median_ms`, `mean_ms`, `min_ms`, `max_ms`). |
+| `TargetVerifier` | `check_environment()`, `verify_output(actual, expected, *, rtol=1e-3, atol=1e-3)` | Return `{"ok", "max_abs_err", "max_rel_err", "checked_elements", "rtol", "atol", "reason"}`. |
+| `ProfileBackend` *(optional)* | `profile(fn, *, output_dir=None, **options)`, `parse_trace(path)` | Set `plugin.profiler = None` if unsupported. |
+| `HardwareCatalog` *(optional)* | `list_devices()`, `get_device(device)`, `compute_roofline(*, device, ops, bytes_moved, duration_ms, dtype="fp32", engine="default")` | Return canonical roofline keys (`device`, `dtype`, `engine`, `arithmetic_intensity`, `achieved_gflops`, `achieved_gbps`, `mfu_percent`, `bwu_percent`, `bottleneck`, `nominal`). Set `plugin.hardware = None` if unsupported. |
+
+**Important portability rules:**
+- **Do NOT import vendor SDKs at module import time** (e.g., lazy-import `torch`, `cuda`, `triton`, `torch_npu` inside methods). `spi.load_target("<slug>")` and `check_environment()` must work cleanly on CPU-only CI machines.
+- Resolve bundled files (such as `hardware/peaks.json`) relative to `manifest.root`.
+- Never add vendor names or SDK imports anywhere under `python/tilelang_harness/`.
+
+## 4. Optional Hardware Tables & Knowledge Pack
+
+- **`targets/<slug>/hardware/`**: Verified device specs and peak throughput/bandwidth tables (cite official specs or measured ceilings—never guess).
+- **`targets/<slug>/knowledge/`**: Target-specific pattern cards (`patterns/*.md`) and falsified directions (`patterns/falsified/*.md`) following `knowledge/templates/`. `tl-harness kb --target <slug>` automatically merges `knowledge/` with your target's `knowledge_dir`.
+
+## 5. Add Conformance Tests & Verify
+
+1. Add a focused test file `tests/targets/test_<slug>_target.py` exercising `load_target("<slug>")` and every advertised capability (with offline fixtures for trace parsers and CPU-safe mocks where hardware is absent).
+2. Extend `tests/targets/test_target_conformance.py` so discovery checks include `<slug>` as an active target.
+3. Run the full verification suite from the repository root:
+
+```bash
+python3 -m pytest -q tests/targets/test_target_conformance.py
+npm test && python3 -m pytest -q
+```

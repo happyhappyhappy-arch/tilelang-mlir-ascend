@@ -205,7 +205,8 @@ class ProjectTest(unittest.TestCase):
         source = self.repo()
         nested = source / 'workspace'
         nested.mkdir()
-        command = ['node', str(ROOT / 'bin/tilelang-harness.js'), 'init', '--local', '--dir', str(nested)]
+        command = ['node', str(ROOT / 'bin/tilelang-harness.js'), 'init', '--local', '--dir', str(nested),
+                   '--target', 'ascend', '--with-autopilot']
         for _ in range(2):
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

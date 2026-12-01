@@ -16,7 +16,8 @@ class InstalledPipelineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)
             installed = subprocess.run(
-                ['node', str(ROOT / 'bin/tilelang-harness.js'), 'init', '--local', '--dir', str(workspace)],
+                ['node', str(ROOT / 'bin/tilelang-harness.js'), 'init', '--local', '--dir', str(workspace),
+                 '--target', 'ascend', '--with-autopilot'],
                 cwd=workspace, capture_output=True, text=True)
             self.assertEqual(installed.returncode, 0, installed.stderr)
             skills = workspace / '.agents/skills'
