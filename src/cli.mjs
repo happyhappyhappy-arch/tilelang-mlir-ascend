@@ -49,7 +49,7 @@ Common Options:
                           Aliases: agy, claude, .agent, generic
                           (init accepts comma-separated or repeated --host)
       --target <list>     Hardware target(s) to install (default: cpu; e.g. ascend, cpu,ascend)
-      --with-autopilot    Also install Layer 2 harness-* orchestration skills (default: off)
+      --with-autopilot    Also install the Layer 2 tilelang-autopilot skill (default: off)
   -y, --yes               Skip interactive prompts and use defaults
       --json              Output machine-readable JSON
   -h, --help              Show help
@@ -450,7 +450,7 @@ export async function main(
           streams.stdout.write('  • Exclude ".tilelang-harness/" in .git/info/exclude (or .gitignore) to keep local runs and distilled KB untracked\n');
           streams.stdout.write('  • Run "tilelang-harness targets" to see active and placeholder backends\n');
           if (flags.withAutopilot) {
-            streams.stdout.write('  • For Layer 2 bulk pipelines, use $harness-new-project / $harness-onboard (shares .tilelang-harness/<project>/)\n');
+            streams.stdout.write('  • For Layer 2 bulk pipelines, use $tilelang-autopilot with .tilelang-harness/<project>/\n');
           }
           streams.stdout.write('  • Run "tilelang-harness doctor" to verify your setup\n');
         }

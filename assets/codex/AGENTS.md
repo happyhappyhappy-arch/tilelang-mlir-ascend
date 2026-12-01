@@ -1,10 +1,7 @@
 <!-- operator-harness -->
 ## TileLang Harness
 
-Use `.agents/skills/tilelang-optimize/SKILL.md` for principle-driven TileLang kernel optimization backed by the deterministic `tl-harness` primitives (`eval`, `profile`, `roofline`, `verify`, `kb`), which log runs automatically to `./history.jsonl` with zero mandatory forms or `.workspace/` setup.
+Use `.agents/skills/tilelang-optimize/SKILL.md` to tune a kernel. Query `tl-harness kb` for the selected target, verify each case against an independent reference, then use `eval`, `profile`, and `roofline` to measure the candidate and explain its performance. Preserve the device execution and timing boundaries.
 
-- Verify numerical correctness against an independent reference before benchmarking; never time a failing kernel or bypass device execution with host fallbacks.
-- Query `tl-harness kb --target <target>` and compute a baseline `roofline` before tuning so edits target the true hardware bottleneck.
-- After a verified optimization session, optionally distill reusable patterns or falsified dead ends using `.agents/skills/tilelang-distill/SKILL.md`.
-- If Layer 2 autopilot skills (`harness-*`) are installed (`--with-autopilot`), use them only when running structured multi-operator `.workspace/` pipelines.
+Run histories live under `.tilelang-harness/<project>/runs/<run-id>/`. Use `.agents/skills/tilelang-distill/SKILL.md` to record reusable findings. For opt-in multi-model or multi-operator pipelines, install with `--with-autopilot` and follow `.agents/skills/tilelang-autopilot/SKILL.md`.
 <!-- /operator-harness -->

@@ -12,50 +12,19 @@ export const CORE_SKILL_NAMES = Object.freeze([
 ]);
 
 export const AUTOPILOT_SKILL_NAMES = Object.freeze([
-  'harness-new-project',
-  'harness-onboard',
-  'harness-resume',
-  'harness-prepare-environment',
-  'harness-establish-baseline',
-  'harness-port-baseline',
-  'harness-analysis',
-  'harness-develop',
-  'harness-status',
-  'harness-next',
-  'harness-automatic',
-  'harness-archive-project',
-  'harness-restore-project',
+  'tilelang-autopilot',
 ]);
 
-export const TARGET_SKILL_MAP = Object.freeze({
-  cpu: Object.freeze([]),
-  ascend: Object.freeze([
-    'ascend-roofline',
-    'ascend950-simulation',
-    'ascend950-device-profiling',
-    'tilelang-ascend-generation',
-    'tilelang-ascend-knowledge',
-  ]),
-});
-
-export const ALL_SKILL_NAMES = Object.freeze([
-  ...CORE_SKILL_NAMES,
-  ...TARGET_SKILL_MAP.ascend,
-  ...AUTOPILOT_SKILL_NAMES,
-]);
-
-function hasBundledSkills(assetsRoot, names) {
-  if (!assetsRoot || !names || names.length === 0) {
-    return false;
-  }
-  const skillsRoot = path.join(assetsRoot, 'skills');
-  return names.some((name) => fs.existsSync(path.join(skillsRoot, name, 'SKILL.md')));
+function discoverSkills(skillsDir) {
+  if (!fs.existsSync(skillsDir)) return [];
+  return fs.readdirSync(skillsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory()
+      && fs.statSync(path.join(skillsDir, entry.name, 'SKILL.md'), { throwIfNoEntry: false })?.isFile())
+    .map((entry) => entry.name)
+    .sort();
 }
 
-export function discoverTargets({
-  packageRoot = PACKAGE_ROOT,
-  assetsRoot = path.join(packageRoot, 'assets'),
-} = {}) {
+function discoverPacks(packageRoot) {
   const byName = new Map();
   const targetsDir = path.join(packageRoot, 'targets');
 
@@ -74,6 +43,7 @@ export function discoverTargets({
         continue;
       }
       const name = raw.name.trim().toLowerCase();
+      const skillsDir = path.join(targetsDir, entry.name, 'skills');
       const status = raw.status === 'active' ? 'active' : 'placeholder';
       byName.set(name, {
         name,
@@ -83,21 +53,10 @@ export function discoverTargets({
         status,
         capabilities: Array.isArray(raw.capabilities) ? [...raw.capabilities] : [],
         description: typeof raw.description === 'string' ? raw.description : '',
-        skills: [...(TARGET_SKILL_MAP[name] || [])],
+        skillsDir,
+        skills: discoverSkills(skillsDir),
       });
     }
-  }
-
-  // Graceful fallback when Ascend target pack manifest is not yet present alongside legacy Ascend skills.
-  if (!byName.has('ascend') && hasBundledSkills(assetsRoot, TARGET_SKILL_MAP.ascend)) {
-    byName.set('ascend', {
-      name: 'ascend',
-      display_name: 'Ascend NPU',
-      status: 'active',
-      capabilities: ['measure', 'profile', 'roofline', 'verify', 'knowledge'],
-      description: 'Huawei Ascend NPU backend (bundled Ascend skill pack)',
-      skills: [...TARGET_SKILL_MAP.ascend],
-    });
   }
 
   // Ensure cpu reference target is always known even in minimal fixture layouts.
@@ -122,11 +81,23 @@ export function discoverTargets({
   });
 }
 
-export function parseTargetList(
-  values,
-  { packageRoot = PACKAGE_ROOT, assetsRoot = path.join(packageRoot, 'assets') } = {},
-) {
-  const discovered = discoverTargets({ packageRoot, assetsRoot });
+export function discoverTargets({ packageRoot = PACKAGE_ROOT } = {}) {
+  return discoverPacks(packageRoot).map(({ skillsDir, ...info }) => info);
+}
+
+// Keep the public inventory exports in sync with the installed target packs.
+export const TARGET_SKILL_MAP = Object.freeze(Object.fromEntries(
+  discoverTargets().map(({ name, skills }) => [name, Object.freeze(skills)]),
+));
+export const ALL_SKILL_NAMES = Object.freeze([
+  ...new Set([...CORE_SKILL_NAMES, ...Object.values(TARGET_SKILL_MAP).flat(), ...AUTOPILOT_SKILL_NAMES]),
+]);
+
+export function parseTargetList(values, options) {
+  return selectTargets(values, discoverTargets(options));
+}
+
+function selectTargets(values, discovered) {
   const byName = new Map(discovered.map((t) => [t.name, t]));
   const activeNames = discovered.filter((t) => t.status === 'active').map((t) => t.name);
   const placeholderNames = discovered.filter((t) => t.status === 'placeholder').map((t) => t.name);
@@ -169,37 +140,27 @@ export function resolveSkillNames({
   packageRoot = PACKAGE_ROOT,
   assetsRoot = path.join(packageRoot, 'assets'),
 } = {}) {
-  const resolvedTargets = parseTargetList(targets, { packageRoot, assetsRoot });
-  const skillsRoot = path.join(assetsRoot, 'skills');
-  const selected = [];
-  const seen = new Set();
-  const add = (name) => {
-    if (!seen.has(name)) {
-      seen.add(name);
-      selected.push(name);
-    }
-  };
-
-  for (const name of CORE_SKILL_NAMES) {
-    add(name);
-  }
+  const discovered = discoverPacks(packageRoot);
+  const resolvedTargets = selectTargets(targets, discovered);
+  const genericRoot = path.join(assetsRoot, 'skills');
+  const skillRoots = new Map(CORE_SKILL_NAMES.map((name) => [name, genericRoot]));
   for (const target of resolvedTargets) {
-    for (const name of TARGET_SKILL_MAP[target] || []) {
-      if (fs.existsSync(path.join(skillsRoot, name, 'SKILL.md'))) {
-        add(name);
+    const pack = discovered.find((entry) => entry.name === target);
+    for (const name of pack.skills) {
+      if (skillRoots.has(name) || AUTOPILOT_SKILL_NAMES.includes(name)) {
+        throw new Error(`conflicting bundled skill "${name}" in target "${target}"`);
       }
+      skillRoots.set(name, pack.skillsDir);
     }
   }
   if (withAutopilot) {
-    for (const name of AUTOPILOT_SKILL_NAMES) {
-      add(name);
-    }
+    for (const name of AUTOPILOT_SKILL_NAMES) skillRoots.set(name, genericRoot);
   }
-
   return {
     targets: resolvedTargets,
     withAutopilot: Boolean(withAutopilot),
-    skillNames: selected,
+    skillNames: [...skillRoots.keys()],
+    skillRoots,
   };
 }
 
@@ -211,7 +172,7 @@ export function inferSelectionFromManifest(manifestData) {
     };
   }
   const filePaths = manifestData && manifestData.files ? Object.keys(manifestData.files) : [];
-  const hasAutopilot = filePaths.some((p) => p.includes('/harness-'));
+  const hasAutopilot = filePaths.some((p) => p.includes('/harness-') || p.includes('/tilelang-autopilot/'));
   const hasAscend = filePaths.some(
     (p) => p.includes('/ascend') || p.includes('/tilelang-ascend-'),
   );
