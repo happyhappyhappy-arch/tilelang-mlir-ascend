@@ -1,0 +1,422 @@
+"""Ascend target SPI. Catalog lookup and trace analysis run entirely offline."""
+
+import csv
+import gzip
+import importlib
+import importlib.util
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import statistics
+import tempfile
+import time
+import zlib
+from collections import Counter, defaultdict
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+
+from tilelang_harness.spi import TargetManifest
+
+
+_STAMP = re.compile(r"(Region|MarkStamp)(\d+)")
+_PIPES = {"SCALAR", "CUBE", "VECTOR", "FIXP", "MTE1", "MTE2", "MTE3"}
+
+
+def _nonnegative(value, name):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return value
+
+
+class AscendHardwareCatalog:
+    def __init__(self, manifest):
+        root = manifest.root / (manifest.hardware_catalog or "hardware")
+        self.peaks = json.loads((root / "peaks.json").read_text(encoding="utf-8"))
+        hardware = json.loads((root / "hardware.json").read_text(encoding="utf-8"))
+        self.variants = {Path(v["config_file"]).stem.lower(): v for v in hardware["variants"]}
+
+    def list_devices(self):
+        return sorted(f"ascend{family}-{cores}" for family, rows in self.peaks["devices"].items()
+                      for cores in rows)
+
+    def get_device(self, device):
+        if not isinstance(device, str):
+            raise ValueError(f"unknown Ascend device: {device!r}")
+        key = device.strip().lower()
+        variant = self.variants.get(key.removesuffix(".ini"))
+        raw = variant["raw_config"] if variant else {}
+        soc = raw.get("SoCInfo", {})
+        if variant:
+            family = key.split("_")[0].removeprefix("ascend")
+            cores = soc["cube_core_cnt"]
+        elif key in self.list_devices():
+            family, cores = key.removeprefix("ascend").split("-")
+        else:
+            raise ValueError(f"unknown Ascend device: {device!r}")
+        peaks = self.peaks["devices"][family].get(cores, {})
+        bandwidth = variant and variant["verified_main_memory_bandwidth_gbps"]
+        nominal = bandwidth is None
+        if nominal:
+            bandwidth = 4000.0 if family == "950dt" else 1600.0
+            if family == "950pr" and int(soc.get("memory_size", 0)) == 112 * 2**30:
+                bandwidth = 1400.0
+        device_id = f"ascend{family}-{cores}" if peaks else Path(variant["config_file"]).stem
+        return {"device": device_id, "family": family, "aic_cores": int(cores),
+                "aiv_cores": int(soc.get("vector_core_cnt") or peaks["aiv_cores"]),
+                "cube_peaks_tflops": peaks.get("cube", {}), "vector_peaks_tflops": peaks.get("vector", {}),
+                "memory_bandwidth_gbps": bandwidth, "nominal": nominal,
+                "peak_source": self.peaks["source_url"] if peaks else None,
+                **({"raw_config": raw} if variant else {})}
+
+    def compute_roofline(self, *, device, ops, bytes_moved, duration_ms, dtype="fp32", engine="default"):
+        spec = self.get_device(device)
+        for name, value in (("ops", ops), ("bytes_moved", bytes_moved), ("duration_ms", duration_ms)):
+            _nonnegative(value, name)
+        if not duration_ms:
+            raise ValueError("duration_ms must be positive")
+        if not isinstance(dtype, str) or not isinstance(engine, str):
+            raise ValueError("dtype and engine must be strings")
+        dtype, engine = dtype.strip().lower(), engine.strip().lower()
+        if engine == "default":
+            engine = "cube" if dtype in spec["cube_peaks_tflops"] else "vector"
+        if engine not in ("cube", "vector") or dtype not in spec[f"{engine}_peaks_tflops"]:
+            raise ValueError(f"unsupported engine/dtype for {device}: {engine}/{dtype}")
+        peak = spec[f"{engine}_peaks_tflops"][dtype] * 1000.0
+        bandwidth = spec["memory_bandwidth_gbps"]
+        intensity = ops / bytes_moved if bytes_moved else (math.inf if ops else 0.0)
+        gflops, gbps = ops / (duration_ms * 1e6), bytes_moved / (duration_ms * 1e6)
+        return {"device": spec["device"], "dtype": dtype, "engine": engine, "nominal": spec["nominal"],
+                "peak_gflops": peak, "memory_bandwidth_gbps": bandwidth, "arithmetic_intensity": intensity,
+                "achieved_gflops": gflops, "achieved_gbps": gbps, "mfu_percent": 100 * gflops / peak,
+                "bwu_percent": 100 * gbps / bandwidth,
+                "bottleneck": "compute" if intensity >= peak / bandwidth else "memory"}
+
+
+def _runtime():
+    try:
+        runtime = importlib.import_module("torch_npu")
+        if runtime.npu.is_available():
+            return runtime
+    except Exception as exc:
+        raise RuntimeError(f"torch_npu unavailable on this host: {exc}") from exc
+    raise RuntimeError("Ascend NPU unavailable on this host")
+
+
+class AscendMeasurementBackend:
+    """timer_fn returns seconds. measure_fn(fn) runs one sample and returns milliseconds."""
+
+    def __init__(self, *, sync_fn=None, timer_fn=None, measure_fn=None):
+        self.sync_fn, self.timer_fn, self.measure_fn = sync_fn, timer_fn, measure_fn
+
+    def synchronize(self):
+        if self.sync_fn is not None:
+            self.sync_fn()
+        elif self.timer_fn is None and self.measure_fn is None:
+            _runtime().npu.synchronize()
+
+    def measure(self, fn, *, warmup=3, repeats=10, **options):
+        if type(warmup) is not int or warmup < 0 or type(repeats) is not int or repeats < 1:
+            raise ValueError("warmup and repeats must be integers with warmup >= 0 and repeats >= 1")
+        timer = options.get("timer_fn", self.timer_fn)
+        measure = options.get("measure_fn", self.measure_fn)
+        sync = options.get("sync_fn", self.sync_fn)
+        if sync is None:
+            sync = _runtime().npu.synchronize if timer is None and measure is None else lambda: None
+        timer = timer or time.perf_counter
+        for _ in range(warmup):
+            fn()
+        sync()
+        samples = []
+        for _ in range(repeats):
+            if measure is None:
+                start = timer()
+                fn()
+                sync()
+                elapsed = (timer() - start) * 1000
+            else:
+                elapsed = measure(fn)
+            samples.append(_nonnegative(elapsed, "sample duration"))
+        return {"backend": "ascend", "unit": "ms", "warmup": warmup, "repeats": repeats,
+                "samples_ms": samples, "median_ms": statistics.median(samples),
+                "mean_ms": statistics.mean(samples), "min_ms": min(samples), "max_ms": max(samples)}
+
+
+def _mark_stamp(events):
+    intervals = defaultdict(list)
+    regions, points = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list))
+    balance = Counter()
+    warnings = set()
+    for name, pipe, core, ts, dur, _ in events:
+        if name == pipe:
+            intervals[pipe, core].append((ts, ts + dur))
+        marker = _STAMP.fullmatch(name)
+        if not marker:
+            continue
+        tag = int(marker[2])
+        if pipe in ("MTE1", "MTE2", "MTE3"):
+            warnings.add(f"MTE pipe barrier warning: {name} on {pipe} inserts an implicit barrier")
+        if marker[1] == "Region":
+            regions[tag][pipe, core].append((ts, dur))
+        elif tag < 0x400:
+            points[tag, pipe][core].append(ts)
+        elif 0x400 <= tag < 0x800 or 0xc00 <= tag < 0x1000:
+            balance[tag & 0x3ff, pipe, core] += 1 if tag < 0x800 else -1
+    for (tag, pipe, core), delta in balance.items():
+        if delta:
+            warnings.add(f"Unbalanced start/stop for tag {tag} on {core}/{pipe}")
+
+    busy = defaultdict(list)
+    for (pipe, core), spans in intervals.items():
+        end, total = -math.inf, 0.0
+        for start, stop in sorted(spans):
+            total += max(0, stop - max(start, end))
+            end = max(end, stop)
+        busy[pipe].append(total)
+    rows = []
+    for tag, tracks in sorted(regions.items()):
+        pipes = sorted({pipe for pipe, _ in tracks} - {"SCALAR"}) or ["SCALAR"]
+        for pipe in pipes:
+            durations, lags = [], []
+            for (lane, core), spans in tracks.items():
+                if lane != pipe:
+                    continue
+                durations.extend(dur for _, dur in spans)
+                issues = sorted(tracks.get(("SCALAR", core), []))
+                if pipe != "SCALAR" and len(issues) == len(spans):
+                    deltas = [ex[0] - issue[0] for ex, issue in zip(sorted(spans), issues)]
+                    if min(deltas) >= 0:
+                        lags.extend(deltas)
+            rows.append({"name": f"Region{tag}", "tag": tag, "exec_pipe": pipe, "count": len(durations),
+                         "mean_us": statistics.mean(durations), "total_us": sum(durations),
+                         "issue_to_exec_lag_mean_us": statistics.mean(lags) if lags else None})
+    markers = []
+    for (tag, pipe), tracks in sorted(points.items()):
+        strides = [b - a for times in tracks.values() for a, b in pairwise(sorted(times))]
+        markers.append({"name": f"MarkStamp{tag}", "tag": tag, "pipe": pipe,
+                        "count": sum(map(len, tracks.values())),
+                        "mean_stride_us": statistics.mean(strides) if strides else None})
+    return {"kind": "mark_stamp", "regions": rows, "point_markers": markers, "warnings": sorted(warnings),
+            "pipe_busy_summary": {pipe: {"cores_seen": len(times), "mean_busy_us": statistics.mean(times),
+                                         "min_busy_us": min(times), "max_busy_us": max(times)}
+                                  for pipe, times in sorted(busy.items())}}
+
+
+def _is_wait(name):
+    return name.upper().startswith(("WAIT_", "SYNC_ALL")) or "BARRIER" in name.upper()
+
+
+def _instr_timeline(events):
+    groups = defaultdict(list)
+    for name, pipe, _, _, dur, args in events:
+        if name.upper().startswith(("SET_FLAG", "SET_INTRA_BLOCK", "SET_CROSS_CORE")):
+            continue
+        frames = [Path(line.strip()).name for line in reversed(str(args.get("code") or "").splitlines())
+                  if line.strip()]
+        source = next((frame for ext in (".asc", ".cce", ".cpp", ".cu") for frame in frames
+                       if frame.split(":")[0].lower().endswith(ext)), next(iter(frames), "<no-debug-info>"))
+        groups[name, pipe, source].append(dur)
+    waits, execs = [], []
+    for (name, pipe, source), values in sorted(groups.items()):
+        rows = waits if _is_wait(name) else execs
+        rows.append({"name": name, "pipe": pipe, "source_loc": source, "count": len(values),
+                     "total_us": sum(values), "mean_us": statistics.mean(values)})
+    total_wait = sum(row["total_us"] for row in waits)
+    for row in waits:
+        row["share_of_total_wait_pct"] = 100 * row["total_us"] / total_wait if total_wait else 0.0
+    for row in execs:
+        row["share_of_total_wait_pct"] = 0.0
+    for rows in (waits, execs):
+        rows.sort(key=lambda row: -row["total_us"])
+    return {"kind": "instr_timeline", "total_wait_us": total_wait, "top_waits": waits[:20],
+            "top_execs": execs[:20]}
+
+
+def _chrome_trace(raw):
+    records = raw.get("traceEvents") if isinstance(raw, dict) else raw
+    if not isinstance(records, list):
+        raise ValueError("expected a Chrome trace event list")
+    stamps, instructions = [], []
+    complete = 0
+    for event in records:
+        if not isinstance(event, dict) or not isinstance(event.get("ph"), str):
+            raise ValueError("invalid Chrome trace event")
+        if event["ph"] != "X":
+            continue
+        name, args = event.get("name"), event.get("args", {})
+        if not isinstance(name, str) or not isinstance(args, dict):
+            raise ValueError("invalid Chrome trace event name or args")
+        ts, dur = event.get("ts"), event.get("dur")
+        ts = _nonnegative(float(ts) if isinstance(ts, str) else ts, "ts")
+        dur = _nonnegative(float(dur) if isinstance(dur, str) else dur, "dur")
+        complete += 1
+        pipe = str(event.get("tid", ""))
+        row = (name, pipe, str(event.get("pid", "")), ts, dur, args)
+        if _STAMP.fullmatch(name) or name == pipe:
+            stamps.append(row)
+        elif pipe in _PIPES or args.get("code") or _is_wait(name):
+            instructions.append(row)
+    if stamps and instructions:
+        return {**_mark_stamp(stamps), **_instr_timeline(instructions), "kind": "mixed_timeline"}
+    if stamps:
+        return _mark_stamp(stamps)
+    if instructions:
+        return _instr_timeline(instructions)
+    if not complete:
+        raise ValueError("trace contains no complete events")
+    return {"kind": "chrome_trace", "complete_events": complete}
+
+
+class AscendProfileBackend:
+    tables = ("OpBasicInfo.csv", "PipeUtilization.csv", "L2Cache.csv", "ArithmeticUtilization.csv")
+
+    def parse_trace(self, path: Path) -> dict[str, Any]:
+        path = Path(path).resolve()
+        if not path.exists():
+            raise FileNotFoundError(path)
+        report = {"backend": "ascend", "source": str(path)}
+        if path.is_dir():
+            runs = [d for d in path.glob("OPPROF_*") if d.is_dir()]
+            if len(runs) > 1:
+                raise ValueError("multiple OPPROF runs; select one directory")
+            files = [d / name for d in [path, *runs] for name in (*self.tables, "trace.json", "trace.json.gz")
+                     if (d / name).is_file()]
+            if not files or len({p.name for p in files}) != len(files):
+                raise ValueError("empty or ambiguous msprof directory")
+            return {**report, "kind": "msprof_directory",
+                    "files": {p.name: self.parse_trace(p) for p in files}}
+        try:
+            if path.name in self.tables:
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    reader = csv.reader(stream, strict=True)
+                    fields = next(reader, [])
+                    # msprof may terminate every line, including the header, with a comma.
+                    trailing = fields[-1:] == [""]
+                    if trailing:
+                        fields.pop()
+                    if not fields or not all(fields) or len(set(fields)) != len(fields):
+                        raise ValueError(f"invalid CSV header in {path}")
+                    rows = []
+                    for values in reader:
+                        if not values:
+                            continue
+                        if trailing and values[-1] == "" and len(values) == len(fields) + 1:
+                            values.pop()
+                        if len(values) != len(fields):
+                            raise ValueError(f"malformed row {reader.line_num} in {path}")
+                        rows.append(dict(zip(fields, values)))
+                    if not rows:
+                        raise ValueError(f"no CSV rows in {path}")
+                    return {**report, "kind": "msprof_csv", "table": path.stem, "rows": rows}
+            if path.name.endswith((".json", ".json.gz")):
+                opener = gzip.open if path.suffix == ".gz" else open
+                with opener(path, "rt", encoding="utf-8-sig") as stream:
+                    return {**report, **_chrome_trace(json.load(stream))}
+        except (csv.Error, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ValueError(f"malformed trace {path}: {exc}") from exc
+        raise ValueError(f"unsupported trace format: {path}")
+
+    def profile(self, fn, *, output_dir=None, **options) -> dict[str, Any]:
+        """profile_fn(fn, output_dir=...) may supply a trace path or a profile report."""
+        if "trace_path" in options:
+            return self.parse_trace(options["trace_path"])
+        if "profile_fn" in options:
+            result = options["profile_fn"](fn, output_dir=output_dir)
+            return {**result, "backend": "ascend"} if isinstance(result, dict) else self.parse_trace(result)
+        runtime = _runtime()
+        out = Path(output_dir) if output_dir is not None else Path(tempfile.mkdtemp(prefix="ascend_profile_"))
+        out.mkdir(parents=True, exist_ok=True)
+        trace = out / "trace.json"
+        with runtime.profiler.profile(activities=[runtime.profiler.ProfilerActivity.NPU]) as prof:
+            fn()
+            runtime.npu.synchronize()
+        prof.export_chrome_trace(str(trace))
+        return self.parse_trace(trace)
+
+
+class AscendTargetVerifier:
+    def check_environment(self):
+        env = {"ok": False, "python": platform.python_version(), "platform": platform.platform(),
+               "torch_npu": False, "npu_available": False, "device_count": 0,
+               "cann_home": os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME"),
+               "msprof_available": shutil.which("msprof") is not None, "reason": None}
+        try:
+            env["torch_npu"] = importlib.util.find_spec("torch_npu") is not None
+            if not env["torch_npu"]:
+                raise RuntimeError("torch_npu unavailable on this host")
+            env["device_count"] = _runtime().npu.device_count()
+            env["ok"] = env["npu_available"] = env["device_count"] > 0
+            if not env["ok"]:
+                env["reason"] = "No Ascend NPU devices found"
+        except Exception as exc:
+            env["reason"] = str(exc)
+        return env
+
+    def verify_output(self, actual, expected, *, rtol=1e-3, atol=1e-3):
+        _nonnegative(rtol, "rtol")
+        _nonnegative(atol, "atol")
+        max_abs = max_rel = 0.0
+        checked, reason = 0, None
+
+        def unpack(value):
+            if hasattr(value, "cpu"):
+                value = value.cpu()
+            return value.tolist() if hasattr(value, "tolist") else value
+
+        def compare(a, b):
+            nonlocal max_abs, max_rel, checked, reason
+            a, b = unpack(a), unpack(b)
+            if isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys():
+                for key in b:
+                    compare(a[key], b[key])
+            elif isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b):
+                for left, right in zip(a, b):
+                    compare(left, right)
+            elif type(a) in (int, float) and type(b) in (int, float):
+                checked += 1
+                if not (math.isfinite(a) and math.isfinite(b)):
+                    max_abs = max_rel = math.inf
+                    reason = reason or "non-finite value"
+                    return
+                error = abs(a - b)
+                max_abs = max(max_abs, error)
+                max_rel = max(max_rel, error / abs(b) if b else (math.inf if error else 0.0))
+                if error > atol + rtol * abs(b):
+                    reason = reason or "tolerance exceeded"
+            else:
+                reason = reason or "shape, keys, or scalar type mismatch"
+
+        compare(actual, expected)
+        return {"ok": reason is None, "max_abs_err": max_abs, "max_rel_err": max_rel,
+                "checked_elements": checked, "rtol": rtol, "atol": atol, "reason": reason}
+
+    def check_no_aicpu_fallback(self, payload):
+        if isinstance(payload, str):
+            try:
+                if Path(payload).is_file():
+                    payload = Path(payload)
+            except (ValueError, OSError):
+                pass  # A log string need not be a valid filename.
+        if isinstance(payload, Path):
+            payload = payload.read_text(encoding="utf-8-sig")
+        if not isinstance(payload, str):
+            payload = json.dumps(payload, ensure_ascii=False)
+        matches = re.findall(r"ai_?cpu(?:_(?:tf_|cust_)?kernels)?", payload, re.I)
+        return {"ok": not matches, "aicpu_status": "detected" if matches else "not_used",
+                "matches": matches, "reason": "AICPU fallback marker detected" if matches else None}
+
+
+class AscendTargetPlugin:
+    def __init__(self, manifest):
+        self.manifest, self.name = manifest, manifest.name
+        self.hardware = AscendHardwareCatalog(manifest)
+        self.measurement = AscendMeasurementBackend()
+        self.profiler = AscendProfileBackend()
+        self.verifier = AscendTargetVerifier()
+
+
+def create_plugin(manifest: TargetManifest) -> AscendTargetPlugin:
+    return AscendTargetPlugin(manifest)

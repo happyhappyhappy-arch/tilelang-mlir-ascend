@@ -1,0 +1,11 @@
+{
+  "schema": "tilelang-harness/target@1",
+  "name": "ascend",
+  "display_name": "Huawei Ascend NPU Target",
+  "status": "active",
+  "adapter": "adapter.py:create_plugin",
+  "capabilities": ["measure", "profile", "roofline", "verify", "knowledge"],
+  "hardware_catalog": "hardware",
+  "knowledge_dir": "knowledge",
+  "description": "Ascend NPU measurement, msprof trace analysis and Ascend 950 roofline data."
+}

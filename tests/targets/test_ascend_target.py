@@ -1,0 +1,337 @@
+import gzip
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tilelang_harness import spi
+
+ROOT = Path(__file__).resolve().parents[2]
+PACK = ROOT / "targets/ascend"
+DEVICE = "ascend950dt-36"
+
+
+@pytest.fixture(scope="module")
+def plugin():
+    return spi.load_target("ascend", ROOT / "targets", include_entry_points=False)
+
+
+def test_spi_and_lazy_load(plugin):
+    for obj, protocol in [(plugin, spi.TargetPlugin), (plugin.hardware, spi.HardwareCatalog),
+                          (plugin.measurement, spi.MeasurementBackend), (plugin.profiler, spi.ProfileBackend),
+                          (plugin.verifier, spi.TargetVerifier)]:
+        assert isinstance(obj, protocol)
+    assert plugin.manifest.root == PACK and plugin.name == "ascend"
+    assert set(plugin.manifest.capabilities) == {"measure", "profile", "roofline", "verify", "knowledge"}
+    probe = """
+import sys
+from tilelang_harness import spi
+class NoVendorImport:
+    def find_spec(self, fullname, *args):
+        if fullname in ('torch', 'torch_npu'):
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, NoVendorImport())
+plugin = spi.load_target('ascend')
+assert plugin.hardware.list_devices()
+assert 'torch_npu' not in sys.modules and 'torch' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True,
+                   env={**os.environ, "PYTHONPATH": str(ROOT / "python"),
+                        "TILELANG_HARNESS_TARGETS_DIR": str(PACK.parent)})
+
+
+def test_catalog(plugin):
+    hw = plugin.hardware
+    assert hw.list_devices() == ["ascend950dt-28", "ascend950dt-32", DEVICE, "ascend950pr-28",
+                                 "ascend950pr-32"]
+    spec = hw.get_device(DEVICE.upper())
+    assert spec["cube_peaks_tflops"]["bf16"] == 486 and spec["vector_peaks_tflops"]["fp32"] == 30
+    assert spec["family"] == "950dt" and spec["peak_source"] and spec["nominal"]
+    for alias in ("Ascend950DT_9591", "ascend950DT_9591.INI"):
+        sku = hw.get_device(alias)
+        assert sku["device"] == DEVICE and sku["aic_cores"] == 36 and sku["aiv_cores"] == 72
+        assert sku["raw_config"]["SoCInfo"]["cube_core_cnt"] == "36"
+        assert sku["memory_bandwidth_gbps"] == 4000
+    for key, bw in (("Ascend950PR_957b", 1400), ("ascend950pr-28", 1600), ("Ascend950PR_9579", 1600)):
+        assert hw.get_device(key)["memory_bandwidth_gbps"] == bw
+    assert hw.get_device("Ascend950DT_950x")["cube_peaks_tflops"] == {}
+    with pytest.raises(ValueError, match="unknown"):
+        hw.get_device("Ascend950DT_9999")
+
+
+def test_verified_sku_bandwidth(plugin, tmp_path):
+    directory = tmp_path / "custom"
+    directory.mkdir()
+    (directory / "peaks.json").write_bytes((PACK / "hardware/peaks.json").read_bytes())
+    catalog = json.loads((PACK / "hardware/hardware.json").read_bytes())
+    variant = next(v for v in catalog["variants"] if v["config_file"] == "Ascend950PR_957b.ini")
+    variant["verified_main_memory_bandwidth_gbps"] = 1234.5
+    (directory / "hardware.json").write_text(json.dumps(catalog))
+    hardware = type(plugin.hardware)(replace(plugin.manifest, root=tmp_path, hardware_catalog="custom"))
+    r = hardware.compute_roofline(device="Ascend950PR_957b", ops=1, bytes_moved=1, duration_ms=1)
+    assert r["memory_bandwidth_gbps"] == 1234.5 and r["nominal"] is False
+
+
+@pytest.mark.parametrize("dtype,engine,selected,peak,traffic,bound", [
+    ("fp16", "default", "cube", 486000, 100, "compute"),
+    ("BF16", "CUBE", "cube", 486000, 1_000_000, "memory"),
+    ("fp32", "default", "vector", 30000, 100, "compute"),
+    ("fp16", "vector", "vector", 60000, 1_000_000, "memory"),
+])
+def test_roofline(plugin, dtype, engine, selected, peak, traffic, bound):
+    r = plugin.hardware.compute_roofline(device="Ascend950DT_9591", ops=2_000_000, bytes_moved=traffic,
+                                         duration_ms=2, dtype=dtype, engine=engine)
+    assert r == {"device": DEVICE, "dtype": dtype.lower(), "engine": selected, "peak_gflops": peak,
+                 "memory_bandwidth_gbps": 4000, "arithmetic_intensity": 2_000_000 / traffic,
+                 "achieved_gflops": 1, "achieved_gbps": traffic / 2_000_000,
+                 "mfu_percent": 100 / peak, "bwu_percent": 100 * (traffic / 2_000_000) / 4000,
+                 "bottleneck": bound, "nominal": True}
+
+
+def test_roofline_boundaries(plugin):
+    roofline = plugin.hardware.compute_roofline
+    args = dict(device=DEVICE, ops=0, bytes_moved=0, duration_ms=1)
+    assert roofline(**args)["arithmetic_intensity"] == 0
+    assert roofline(**{**args, "ops": 1})["arithmetic_intensity"] == math.inf
+    for key in ("ops", "bytes_moved", "duration_ms"):
+        for value in (-1, True, "3", math.inf, math.nan):
+            with pytest.raises(ValueError):
+                roofline(**{**args, key: value})
+    for patch in ({"duration_ms": 0}, {"engine": "warp"}, {"engine": "cube", "dtype": "fp32"},
+                  {"dtype": "fp64"}, {"device": "Ascend950DT_950x"}):
+        with pytest.raises(ValueError):
+            roofline(**{**args, **patch})
+
+
+def event(name, pipe, ts, dur=0, *, core="core0", **args):
+    return dict(ph="X", pid=core, tid=pipe, ts=ts, dur=dur, name=name, args=args)
+
+
+def test_msprof_tables_and_directory(plugin, tmp_path):
+    run = tmp_path / "OPPROF_0"
+    run.mkdir()
+    tables = {"OpBasicInfo": ("Op Name", "Task Duration(us)", "matmul,packed", "2.0"),
+              "PipeUtilization": ("block_id", "aic_cube_ratio", "0", "0.80"),
+              "L2Cache": ("block_id", "aic_read_hit_rate(%)", "1", "90"),
+              "ArithmeticUtilization": ("block_id", "aiv_vec_ratio", "1", "NA")}
+    expected = {}
+    for name, (col1, col2, value1, value2) in tables.items():
+        path = run / f"{name}.csv"
+        # The vendor exporter writes a BOM and may leave a trailing delimiter.
+        end = "," if name != "L2Cache" else ""
+        path.write_text(f'{col1},{col2}{end}\n"{value1}",{value2}{end}\n', encoding="utf-8-sig")
+        row = plugin.profiler.parse_trace(path)
+        assert row == {"backend": "ascend", "source": str(path), "kind": "msprof_csv", "table": name,
+                       "rows": [{col1: value1, col2: value2}]}
+        expected[path.name] = row
+    trace = run / "trace.json"
+    trace.write_text(json.dumps([event("Region1", "VECTOR", 0, 1)]))
+    expected[trace.name] = plugin.profiler.parse_trace(trace)
+    for directory in (tmp_path, run):
+        assert plugin.profiler.parse_trace(directory) == {
+            "backend": "ascend", "kind": "msprof_directory", "source": str(directory), "files": expected}
+    (tmp_path / "OPPROF_1").mkdir()
+    with pytest.raises(ValueError, match="multiple"):
+        plugin.profiler.parse_trace(tmp_path)
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_mark_stamp(plugin, tmp_path, compressed):
+    events = [event("CUBE", "CUBE", 1, 3), event("CUBE", "CUBE", 2, 4),
+              event("CUBE", "CUBE", 2, 1, core="core1"),
+              event("Region3", "SCALAR", 0, 1), event("Region3", "CUBE", 1, 3),
+              event("Region3", "SCALAR", 10, 1), event("Region3", "CUBE", 13, 5),
+              event("MarkStamp7", "SCALAR", 8), event("MarkStamp7", "SCALAR", 5),
+              event("MarkStamp7", "SCALAR", 60, core="core1"),
+              event("MarkStamp1027", "MTE2", 0), event("MarkStamp3075", "MTE2", 2, core="core1")]
+    raw = json.dumps(events if compressed else {"traceEvents": events}).encode()
+    path = tmp_path / ("trace.json.gz" if compressed else "trace.json")
+    path.write_bytes(gzip.compress(raw) if compressed else raw)
+    r = plugin.profiler.parse_trace(path)
+    assert r["kind"] == "mark_stamp" and r["backend"] == "ascend" and r["source"] == str(path)
+    assert r["pipe_busy_summary"]["CUBE"] == {"cores_seen": 2, "mean_busy_us": 3, "min_busy_us": 1,
+                                              "max_busy_us": 5}
+    assert r["regions"] == [{"tag": 3, "name": "Region3", "exec_pipe": "CUBE", "count": 2,
+                              "total_us": 8, "mean_us": 4, "issue_to_exec_lag_mean_us": 2}]
+    assert r["point_markers"] == [{"name": "MarkStamp7", "tag": 7, "pipe": "SCALAR", "count": 3,
+                                    "mean_stride_us": 3}]
+    assert any("MTE pipe barrier" in w for w in r["warnings"])
+    assert any("Unbalanced start/stop" in w for w in r["warnings"])
+
+
+def test_instr_timeline(plugin, tmp_path):
+    trace = tmp_path / "trace.json"
+    header = "include/sync.h:4"
+    events = [event("WAIT_FLAG", "MTE2", 0, 1, code=f"{header}\nkernel.asc:8"),
+              event("WAIT_FLAG", "MTE2", 2, 3, core="core1", code=f"kernel.asc:8\n{header}"),
+              event("WAIT_FLAG", "MTE2", 7, 1, code="kernel.asc:9"),
+              event("BARRIER", "SCALAR", 1, 1), event("SYNC_ALL", "SCALAR", 3, 2),
+              event("MMAD", "CUBE", 2, 7, code="matmul.asc:13"), event("SET_FLAG", "CUBE", 9, 1)]
+    trace.write_text(json.dumps(events))
+    r = plugin.profiler.parse_trace(trace)
+    assert r["kind"] == "instr_timeline" and r["total_wait_us"] == 8
+    assert len(r["top_waits"]) == 4 and r["top_waits"][0] == {
+        "name": "WAIT_FLAG", "pipe": "MTE2", "source_loc": "kernel.asc:8", "count": 2,
+        "total_us": 4, "mean_us": 2, "share_of_total_wait_pct": 50}
+    assert [row["source_loc"] for row in r["top_execs"]] == ["matmul.asc:13"]
+    trace.write_text(json.dumps([*events, event("Region4", "CUBE", "2", "7")]))
+    mixed = plugin.profiler.parse_trace(trace)
+    assert mixed["kind"] == "mixed_timeline" and mixed["top_waits"] == r["top_waits"]
+    assert mixed["regions"][0]["total_us"] == 7 and mixed["top_execs"] == r["top_execs"]
+
+
+def test_bad_profiles(plugin, tmp_path):
+    parse = plugin.profiler.parse_trace
+    with pytest.raises(FileNotFoundError):
+        parse(tmp_path / "missing.json")
+    with pytest.raises(ValueError):
+        parse(tmp_path)
+    for name, data in (("bad.txt", b"text"), ("trace.json.gz", b"not gzip"),
+                       ("trace.json", b"{"), ("trace.json", b"{}"), ("trace.json", b"[null]"),
+                       ("trace.json", b'[{"ph":"X","name":"MMAD","dur":1}]'),
+                       ("PipeUtilization.csv", b""), ("PipeUtilization.csv", b"a,b\n1,2,3"),
+                       ("L2Cache.csv", b'a,b\n"unclosed,0')):
+        path = tmp_path / name
+        path.write_bytes(data)
+        with pytest.raises(ValueError):
+            parse(path)
+
+
+def test_offline_profile_hooks(plugin, tmp_path):
+    trace = tmp_path / "trace.json"
+    calls = []
+
+    def collect(fn, *, output_dir):
+        fn()
+        trace.write_text(json.dumps([event("MMAD", "CUBE", 0, 7, code="k.asc:1")]))
+        assert output_dir == tmp_path
+        return trace
+
+    report = plugin.profiler.profile(lambda: calls.append(1), output_dir=tmp_path, profile_fn=collect)
+    assert report == plugin.profiler.profile(lambda: pytest.fail("offline replay ran fn"), trace_path=trace)
+    assert calls == [1] and report["kind"] == "instr_timeline"
+
+
+def test_measurement_hooks(plugin):
+    calls, ticks = [], iter([0, .125, 1, 1.25])
+    sync = lambda: calls.append("sync")
+    backend = type(plugin.measurement)(sync_fn=sync)
+    backend.synchronize()
+    report = backend.measure(lambda: calls.append("fn"), warmup=1, repeats=2, timer_fn=ticks.__next__)
+    assert calls == ["sync", "fn", "sync", "fn", "sync", "fn", "sync"]
+    assert report == {"backend": "ascend", "unit": "ms", "warmup": 1, "repeats": 2,
+                      "samples_ms": [125, 250], "median_ms": 187.5, "mean_ms": 187.5,
+                      "min_ms": 125, "max_ms": 250}
+    assert plugin.measurement.measure(lambda: 4, warmup=0, repeats=1,
+                                      measure_fn=lambda fn: fn())["samples_ms"] == [4]
+    for opts in ({"warmup": True}, {"repeats": False}, {"warmup": -1}, {"repeats": 0}, {"repeats": 1.5}):
+        with pytest.raises(ValueError):
+            plugin.measurement.measure(lambda: None, **opts)
+
+
+def test_no_runtime(plugin, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_npu", None)
+    env = plugin.verifier.check_environment()
+    assert env["torch_npu"] is env["npu_available"] is env["ok"] is False
+    assert env["device_count"] == 0 and env["reason"] and env["platform"] and env["python"]
+    assert "cann_home" in env and isinstance(env["msprof_available"], bool)
+    for run in (plugin.measurement.synchronize, lambda: plugin.measurement.measure(lambda: None),
+                lambda: plugin.profiler.profile(lambda: None)):
+        with pytest.raises(RuntimeError, match="torch_npu unavailable"):
+            run()
+
+
+def test_runtime_capture(plugin, monkeypatch, tmp_path):
+    calls = []
+
+    def export(path):
+        calls.append("export")
+        Path(path).write_text(json.dumps([event("MatMul", 1, "0", "5")]))
+
+    @contextmanager
+    def profile(*, activities):
+        assert activities == ["NPU"]
+        calls.append("start")
+        yield SimpleNamespace(export_chrome_trace=export)
+        calls.append("stop")
+
+    runtime = SimpleNamespace(
+        npu=SimpleNamespace(is_available=lambda: True, synchronize=lambda: calls.append("sync")),
+        profiler=SimpleNamespace(profile=profile, ProfilerActivity=SimpleNamespace(NPU="NPU")),
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", runtime)
+    report = plugin.profiler.profile(lambda: calls.append("fn"), output_dir=tmp_path)
+    assert calls == ["start", "fn", "sync", "stop", "export"]
+    assert report["kind"] == "chrome_trace" and Path(report["source"]).is_file()
+    calls.clear()
+    measured = plugin.measurement.measure(lambda: calls.append("fn"), warmup=1, repeats=2)
+    assert calls == ["fn", "sync", "fn", "sync", "fn", "sync"] and measured["min_ms"] >= 0
+
+
+def test_output_verification(plugin):
+    verify = plugin.verifier.verify_output
+    tensor = SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: [1, 1.5]))
+    assert verify({"x": tensor}, {"x": (1, 2)}, atol=0.5) == {
+        "ok": True, "checked_elements": 2, "max_abs_err": 0.5, "max_rel_err": 0.25,
+        "rtol": 1e-3, "atol": 0.5, "reason": None}
+    for a, b in [(tensor, [1, 2]), (math.nan, 1), (math.inf, math.inf), (True, 1),
+                 ([[1], 2], [1, 2]), ([1], [1, 2]), ({"x": 1}, {"y": 1})]:
+        r = verify(a, b)
+        assert r["ok"] is False and r["reason"]
+    assert verify(2, 0)["max_rel_err"] == math.inf
+    with pytest.raises(ValueError):
+        verify(1, 1, rtol=math.nan)
+
+
+def test_fallback_detection(plugin, tmp_path):
+    check = plugin.verifier.check_no_aicpu_fallback
+    assert check(["MMAD", {"engine": "AICORE"}]) == {
+        "ok": True, "aicpu_status": "not_used", "matches": [], "reason": None}
+    text = "AICPU ai_cpu libaicpu_kernels.so AICPU_tf_kernels AICPU_CUST_KERNELS"
+    path = tmp_path / "kernels.txt"
+    path.write_text(text)
+    for payload in (path, str(path), text, [{"tasks": [text]}]):
+        r = check(payload)
+        assert r["ok"] is False and r["aicpu_status"] == "detected" and r["reason"]
+        assert [m.lower() for m in r["matches"]] == [
+            "aicpu", "ai_cpu", "aicpu_kernels", "aicpu_tf_kernels", "aicpu_cust_kernels"]
+
+
+def test_baselines():
+    catalog = (PACK / "baselines.yaml").read_text()
+    assert catalog.startswith("schema: tilelang-harness/baselines@1\ntarget: ascend\nrepositories:\n")
+    entries = re.findall(r"  - name: (\S+)\n    url: (\S+)\n    category: (\S+)\n    scope: (.+)\n", catalog)
+    expected = {"cann/ops-transformer", "cann/ops-nn", "cann/ops-math", "cann/ops-cv",
+                "cann/ascend-transformer-boost", "cann/catlass", "sgl-project/sgl-kernel-npu",
+                "vllm-project/vllm-ascend", "cann/cann-samples", "cann/asc-devkit"}
+    assert len(entries) == len(expected) and {e[0] for e in entries} == expected
+    for name, url, _, _ in entries:
+        host = "gitcode.com" if name.startswith("cann/") else "github.com"
+        assert url == f"https://{host}/{name}"
+
+
+def test_knowledge_cards():
+    root = PACK / "knowledge"
+    cards = list(root.rglob("*.md"))
+    assert {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_dir()} == {
+        "patterns", "patterns/falsified"}
+    assert {p.parent for p in cards} == {root / "patterns", root / "patterns/falsified"}
+    for card in cards:
+        layer = "falsified" if card.parent.name == "falsified" else "pattern"
+        text = card.read_text(encoding="utf-8")
+        assert "/home/" not in text and "/Users/" not in text and card.name != "INDEX.md"
+        front = re.match(r"^---\n((?:[a-z_]+: [^\n]+\n)+)---\n", text)
+        assert front, card
+        fields = dict(line.split(": ", 1) for line in front[1].splitlines())
+        assert fields["id"] == f"{layer}/{card.stem}" and fields["layer"] == layer
+        assert fields["arch"] == "[Ascend950]" and fields["status"] == "active"
+        for link in re.findall(r"\]\((?!https?://)([^)#]+)(?:#[^)]*)?\)", text):
+            assert (card.parent / link).is_file(), (card, link)

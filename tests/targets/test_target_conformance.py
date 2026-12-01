@@ -27,8 +27,8 @@ def cpu():
 def test_discovery(monkeypatch, tmp_path):
     monkeypatch.delenv("TILELANG_HARNESS_TARGETS_DIR", raising=False)
     assert default_targets_dir() == TARGETS
-    assert set(discover_targets(**LOCAL)) == {"cpu", "cuda", "rocm"}
-    assert [m.name for m in list_active_targets(**LOCAL)] == ["cpu"]
+    assert set(discover_targets(**LOCAL)) == {"ascend", "cpu", "cuda", "rocm"}
+    assert [m.name for m in list_active_targets(**LOCAL)] == ["ascend", "cpu"]
     assert [m.name for m in list_placeholder_targets(**LOCAL)] == ["cuda", "rocm"]
     monkeypatch.setenv("TILELANG_HARNESS_TARGETS_DIR", str(tmp_path))
     assert discover_targets(include_entry_points=False) == {}
@@ -161,6 +161,6 @@ def test_entry_point_adapters(monkeypatch, tmp_path):
 def test_core_is_vendor_neutral():
     forbidden = (b"ascend", b"cann", b"torch_npu", b"aicpu", b"msprof")
     for path in (ROOT / "python/tilelang_harness").rglob("*"):
-        if path.is_file():
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
             content = path.read_bytes().lower()
             assert not any(word in content for word in forbidden), path
