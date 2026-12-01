@@ -2,6 +2,8 @@
 
 TileLang Harness discovers hardware backends purely from `targets/<slug>/target.json` without touching `python/tilelang_harness/`. You can contribute a new target (such as `cuda` or `rocm`, or a custom accelerator) in a single self-contained pull request.
 
+See also: [Architecture](architecture.md) · [Custom KB](custom-kb.md) · [Roadmap](ROADMAP.md)
+
 ## 1. Scaffold from `targets/_template/`
 
 Copy `targets/_template/` to `targets/<slug>/` (or fill in an existing placeholder slot such as `targets/cuda/` or `targets/rocm/`):
@@ -49,10 +51,12 @@ Implement `create_plugin(manifest: TargetManifest)` returning a `TargetPlugin` m
 - Resolve bundled files (such as `hardware/peaks.json`) relative to `manifest.root`.
 - Never add vendor names or SDK imports anywhere under `python/tilelang_harness/`.
 
-## 4. Optional Hardware Tables & Knowledge Pack
+## 4. Optional Hardware Tables, Knowledge, Skills & Examples
 
 - **`targets/<slug>/hardware/`**: Verified device specs and peak throughput/bandwidth tables (cite official specs or measured ceilings—never guess).
 - **`targets/<slug>/knowledge/`**: Target-specific pattern cards (`patterns/*.md`) and falsified directions (`patterns/falsified/*.md`) following `knowledge/templates/`. `tl-harness kb --target <slug>` automatically merges `knowledge/` with your target's `knowledge_dir`.
+- **`targets/<slug>/skills/`**: Optional hardware-specific agent skills automatically installed when users run `npx github:tile-ai/tilelang-harness init --target <slug>`.
+- **`targets/<slug>/examples/`**: Optional target-specific kernel examples and reference benchmarks.
 
 ## 5. Add Conformance Tests & Verify
 

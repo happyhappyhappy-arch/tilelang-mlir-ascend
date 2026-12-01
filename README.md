@@ -6,7 +6,7 @@
 
 Five deterministic measurement primitives · Ultra-thin principle-driven agent skills · Pluggable hardware targets & KB · Optional autopilot.
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Targets](#hardware-targets) · [Adding a Target](docs/adding-a-target.md) · [Custom KB](docs/custom-kb.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Targets](#hardware-targets) · [Architecture](docs/architecture.md) · [Adding a Target](docs/adding-a-target.md) · [Custom KB](docs/custom-kb.md) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -19,18 +19,18 @@ Strong coding agents do not need heavy state machines or bureaucratic checklists
 TileLang Harness separates kernel optimization into three cleanly layered pieces with strict one-way dependencies:
 
 ```text
-Layer 2 · Optional Autopilot   python/tilelang_harness/autopilot/ + harness-* skills (--with-autopilot)
+Layer 2 · Optional Autopilot   python/tilelang_harness/autopilot/ + tilelang-autopilot skill (--with-autopilot)
           └─ Opt-in workflow orchestration for high-volume multi-operator pipelines.
-Layer 1 · Ultra-Thin Skills    tilelang-optimize + tilelang-distill (installed via npx)
+Layer 1 · Ultra-Thin Skills    assets/skills/{tilelang-optimize,tilelang-distill} (installed via npx)
           └─ ~40-line principle-driven skills for Codex, Claude Code, Antigravity, and .agent.
 Layer 0 · Core Toolkit         tl-harness CLI + Thin MCP (eval, profile, roofline, verify, kb)
           └─ Pure Python >= 3.10 stdlib, zero upfront project.json ceremony, isolated .tilelang-harness/<project>/runs/<run-id>/history.jsonl.
           └─ Pluggable Target SPI (targets/<name>/target.json) + Pluggable KB (tilelang_harness.kb)
 ```
 
-- **Zero ceremony by default**: Run `tl-harness` in any repository with no upfront `project.json`, `.workspace/`, or mandatory Markdown forms. Every invocation emits one canonical JSON envelope and lazily logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` so multiple operators and parallel agents never collide.
+- **Zero ceremony by default**: Run `tl-harness` in any repository with no upfront `project.json` or mandatory Markdown forms. Every invocation emits one canonical JSON envelope and lazily logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` so multiple operators and parallel agents never collide.
 - **Hard physical invariants enforced by tools**: Correctness before timing, `NaN`-prefilled output checks, paired AB/BA benchmarking, roofline MFU/BWU grounding, and isolated target adapters.
-- **Zero vendor leakage in Core**: Layer 0 (`python/tilelang_harness/`) contains zero vendor SDK imports or hardware assumptions. All device-specific code, peak catalogs, profilers, and micro-architecture cards live inside `targets/<name>/`.
+- **Zero vendor leakage in Core**: Layer 0 (`python/tilelang_harness/`) contains zero vendor SDK imports or hardware assumptions. All device-specific adapters, peak catalogs, profilers, target skills (`targets/<name>/skills/`), examples (`targets/<name>/examples/`), and micro-architecture cards live strictly inside `targets/<name>/`.
 
 ---
 
@@ -41,7 +41,7 @@ We keep the target matrix strictly honest—no speculative parsers or hallucinat
 | Target | Status | Capabilities | Notes |
 | --- | --- | --- | --- |
 | `cpu` | **Active** | `measure`, `profile`, `roofline`, `verify` | Zero-dependency reference & CI target (`targets/cpu/`) |
-| `ascend` | **Active** | `measure`, `profile`, `roofline`, `verify`, `knowledge` | Huawei Ascend NPU deep-integration target pack (`targets/ascend/`) |
+| `ascend` | **Active** | `measure`, `profile`, `roofline`, `verify`, `knowledge` | Huawei Ascend NPU target pack (`targets/ascend/`: adapter, hardware, knowledge, skills, examples) |
 | `cuda` | **Placeholder** | — | Open community slot (`targets/cuda/`) — [contribute in 1 PR](docs/adding-a-target.md) |
 | `rocm` | **Placeholder** | — | Open community slot (`targets/rocm/`) — [contribute in 1 PR](docs/adding-a-target.md) |
 
@@ -62,10 +62,10 @@ npx github:tile-ai/tilelang-harness
 # Lean global install (default --target cpu; zero Ascend files, zero Layer 2 ceremony)
 npx github:tile-ai/tilelang-harness init --global --host codex,claude-code
 
-# Include Huawei Ascend NPU target skills
+# Include Huawei Ascend NPU target skills (loaded from targets/ascend/skills/)
 npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend
 
-# Opt in to Layer 2 Autopilot (harness-* workflow skills for bulk pipelines)
+# Opt in to Layer 2 Autopilot (adds tilelang-autopilot for bulk pipelines)
 npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend --with-autopilot
 
 # Verify installation and local Node / Python runtime
@@ -149,15 +149,16 @@ After a verified optimization session, invoke `$tilelang-distill` (or `tl-harnes
 
 ## Optional Layer 2 Autopilot
 
-For large-scale, unattended multi-operator generation pipelines (e.g., coordinating many smaller models across structured projects, search trees, and budget controls), install with `--with-autopilot` or use `python -m tilelang_harness.autopilot`. Layer 2 shares the same `.tilelang-harness/<project>/` runtime root (keeping `--legacy` read support for `.workspace/`), while Layer 0 never imports Layer 2 and requires no upfront `project.json`.
+For large-scale, unattended multi-operator generation pipelines (e.g., coordinating many smaller models across structured projects, search trees, and budget controls), install the `tilelang-autopilot` skill with `--with-autopilot` or run `python -m tilelang_harness.autopilot`. Layer 2 shares the same `.tilelang-harness/<project>/` runtime root (retaining `--legacy` read support for older workspace layouts), while Layer 0 never imports Layer 2 and requires no upfront `project.json`.
 
 ---
 
 ## Contributing & Development
 
+- **Architecture specification**: See [docs/architecture.md](docs/architecture.md) for the three-layer architecture, target SPI, CLI/MCP envelopes, and unified runtime layout.
 - **Adding CUDA, ROCm, or another accelerator**: See [docs/adding-a-target.md](docs/adding-a-target.md) for the 1-PR target pack guide using `targets/_template/` and `tests/targets/test_target_conformance.py`.
 - **Connecting your own RAG / vector DB / external MCP KB**: See [docs/custom-kb.md](docs/custom-kb.md).
-- **Architecture contract**: See [docs/architecture/wave0-contract.md](docs/architecture/wave0-contract.md) for the frozen SPI, CLI/MCP envelopes, and layer boundaries.
+- **Roadmap**: See [docs/ROADMAP.md](docs/ROADMAP.md) for upcoming targets, CAKE pre-compile verifiers, `TileSight` cost model integration, and standalone packaging plans.
 - **Running tests**:
 
 ```bash

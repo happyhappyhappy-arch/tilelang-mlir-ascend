@@ -2,6 +2,8 @@
 
 Knowledge retrieval and distillation in TileLang Harness are decoupled from storage behind a minimal `KnowledgeBackend` protocol (`python/tilelang_harness/kb/protocol.py`). You are never locked into built-in Markdown files: keep the zero-dependency `local` backend, plug in your own RAG / vector DB / team wiki in ~20 lines of Python, or disable the built-in KB (`none`) when your agent already uses an external RAG/Wiki MCP server.
 
+See also: [Architecture](architecture.md) · [Adding a Target](adding-a-target.md) · [Roadmap](ROADMAP.md)
+
 ## Backend Selection Precedence
 
 Every `tl-harness kb` CLI call and `tilelang_harness_kb` MCP call resolves its backend in this order:

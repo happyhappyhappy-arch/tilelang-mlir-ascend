@@ -6,7 +6,7 @@
 
 五个确定性评测原语 · 极薄原则驱动技能 · 可插拔硬件 Target 与知识库 · 按需启用 Autopilot。
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [快速上手](#快速上手) · [硬件 Target](#硬件-target-支持矩阵) · [新增 Target 指南](docs/adding-a-target.md) · [自定义知识库](docs/custom-kb.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [快速上手](#快速上手) · [硬件 Target](#硬件-target-支持矩阵) · [架构设计](docs/architecture.md) · [新增 Target 指南](docs/adding-a-target.md) · [自定义知识库](docs/custom-kb.md) · [路线图](docs/ROADMAP.md)
 
 </div>
 
@@ -19,18 +19,18 @@
 TileLang Harness 采用严格单向依赖的三层轻量架构：
 
 ```text
-Layer 2 · 可选 Autopilot       python/tilelang_harness/autopilot/ + harness-* 技能（--with-autopilot）
+Layer 2 · 可选 Autopilot       python/tilelang_harness/autopilot/ + tilelang-autopilot 技能（--with-autopilot）
           └─ 面向批量多算子自动生成的重编排子模块，按需启用。
-Layer 1 · 极薄技能             tilelang-optimize + tilelang-distill（通过 npx 安装）
+Layer 1 · 极薄技能             assets/skills/{tilelang-optimize,tilelang-distill}（通过 npx 安装）
           └─ ~40 行原则驱动技能，适配 Codex、Claude Code、Antigravity 与通用 .agent。
 Layer 0 · 核心工具链           tl-harness CLI + Thin MCP（eval / profile / roofline / verify / kb）
           └─ 纯 Python >= 3.10 标准库，无需预建 project.json，按 .tilelang-harness/<project>/runs/<run-id>/history.jsonl 自动隔离日志。
           └─ 可插拔 Target SPI（targets/<name>/target.json）+ 可插拔知识库（tilelang_harness.kb）
 ```
 
-- **默认零仪式感**：在任意算子仓库直接运行 `tl-harness`，无需预建 `project.json`、`.workspace/` 或 Markdown 表单；每次调用输出统一 JSON 信封并按需懒创建写入 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`，多算子与多 Agent 并行零冲突。
+- **默认零仪式感**：在任意算子仓库直接运行 `tl-harness`，无需预建 `project.json` 或 Markdown 表单；每次调用输出统一 JSON 信封并按需懒创建写入 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`，多算子与多 Agent 并行零冲突。
 - **工具强制防呆铁律**：精度先于计时、`NaN` 哨兵输出校验、同批 AB/BA 配对测速、Roofline MFU/BWU 定界与独立适配器隔离。
-- **核心层零厂商耦合**：Layer 0（`python/tilelang_harness/`）不含任何厂商 SDK 或硬件假设；所有硬件峰值表、profiler 解析器与微架构经验卡都收敛在 `targets/<name>/` 内。
+- **核心层零厂商耦合**：Layer 0（`python/tilelang_harness/`）不含任何厂商 SDK 或硬件假设；所有硬件适配器、峰值表、profiler 解析器、专属技能（`targets/<name>/skills/`）、示例（`targets/<name>/examples/`）与微架构经验卡都收敛在 `targets/<name>/` 内。
 
 ---
 
@@ -41,7 +41,7 @@ Layer 0 · 核心工具链           tl-harness CLI + Thin MCP（eval / profile 
 | Target | 状态 | 能力 | 说明 |
 | --- | --- | --- | --- |
 | `cpu` | **Active** | `measure`, `profile`, `roofline`, `verify` | 零硬件依赖的参考与 CI 目标（`targets/cpu/`） |
-| `ascend` | **Active** | `measure`, `profile`, `roofline`, `verify`, `knowledge` | 华为昇腾 NPU 深度集成 Target Pack（`targets/ascend/`） |
+| `ascend` | **Active** | `measure`, `profile`, `roofline`, `verify`, `knowledge` | 华为昇腾 NPU Target Pack（`targets/ascend/`：适配器、硬件表、知识卡、技能与示例） |
 | `cuda` | **Placeholder** | — | 开放社区占位槽（`targets/cuda/`），欢迎 [1 个 PR 贡献](docs/adding-a-target.md) |
 | `rocm` | **Placeholder** | — | 开放社区占位槽（`targets/rocm/`），欢迎 [1 个 PR 贡献](docs/adding-a-target.md) |
 
@@ -62,10 +62,10 @@ npx github:tile-ai/tilelang-harness
 # 精简全局安装（默认 --target cpu，零昇腾文件、零 Layer 2 仪式）
 npx github:tile-ai/tilelang-harness init --global --host codex,claude-code
 
-# 按需叠加华为昇腾 NPU Target 技能
+# 按需叠加华为昇腾 NPU Target 技能（从 targets/ascend/skills/ 加载）
 npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend
 
-# 按需启用 Layer 2 Autopilot（用于批量多算子流水线的 harness-* 技能）
+# 按需启用 Layer 2 Autopilot（安装 tilelang-autopilot 用于批量多算子流水线）
 npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend --with-autopilot
 
 # 检查安装完整性与本机 Node / Python 运行时
@@ -135,15 +135,16 @@ tl-harness mcp
 
 ## 可选 Layer 2 Autopilot
 
-如需面向大量算子运行无人值守的批量生成流水线（多项目隔离、`search@2` 搜索树、预算与调度控制），可在安装时加上 `--with-autopilot` 或调用 `python -m tilelang_harness.autopilot`。Layer 2 与 Layer 0 共享统一的 `.tilelang-harness/<project>/` 运行目录（保留 `--legacy` 读取旧 `.workspace/`），而 Layer 0 永远不依赖 Layer 2 且无需预建 `project.json`。
+如需面向大量算子运行无人值守的批量生成流水线（多项目隔离、`search@2` 搜索树、预算与调度控制），可在安装时加上 `--with-autopilot` 启用 `tilelang-autopilot` 技能，或调用 `python -m tilelang_harness.autopilot`。Layer 2 与 Layer 0 共享统一的 `.tilelang-harness/<project>/` 运行目录（保留 `--legacy` 读取旧工作区），而 Layer 0 永远不依赖 Layer 2 且无需预建 `project.json`。
 
 ---
 
 ## 参与贡献与本地测试
 
+- **架构规范**：请参阅 [docs/architecture.md](docs/architecture.md)，了解三层架构、Target SPI、CLI/MCP 信封与统一运行目录。
 - **新增 CUDA、ROCm 或其他硬件后端**：请参阅 [docs/adding-a-target.md](docs/adding-a-target.md)，基于 `targets/_template/` 与 `tests/targets/test_target_conformance.py` 在 1 个 PR 内完成接入。
 - **接入自定义 RAG / 向量库或外部 MCP 知识库**：请参阅 [docs/custom-kb.md](docs/custom-kb.md)。
-- **架构契约**：请参阅 [docs/architecture/wave0-contract.md](docs/architecture/wave0-contract.md)。
+- **开发路线图**：请参阅 [docs/ROADMAP.md](docs/ROADMAP.md)，查看 `cuda`/`rocm` 后端接入、CAKE 编译前校验、`TileSight` 代价模型挂钩与单二进制引擎规划。
 - **运行全部测试**：
 
 ```bash
