@@ -17,32 +17,36 @@ import {
   renderSkillFileForHost,
 } from './hosts.mjs';
 
+import {
+  ALL_SKILL_NAMES,
+  AUTOPILOT_SKILL_NAMES,
+  CORE_SKILL_NAMES,
+  DEFAULT_TARGET,
+  TARGET_SKILL_MAP,
+  discoverTargets,
+  inferSelectionFromManifest,
+  parseTargetList,
+  resolveSkillNames,
+} from './targets.mjs';
+
+export {
+  ALL_SKILL_NAMES,
+  AUTOPILOT_SKILL_NAMES,
+  CORE_SKILL_NAMES,
+  DEFAULT_TARGET,
+  TARGET_SKILL_MAP,
+  discoverTargets,
+  parseTargetList,
+  resolveSkillNames,
+};
+
 export const START_MARKER = '<!-- operator-harness -->';
 export const END_MARKER = '<!-- /operator-harness -->';
 export const MANIFEST_SCHEMA_V1 = 'operator-harness/installation@1';
 export const MANIFEST_SCHEMA_V2 = 'operator-harness/installation@2';
 export const TRANSACTION_SCHEMA_V1 = 'operator-harness/install-transaction@1';
 
-export const SKILL_NAMES = Object.freeze([
-  'ascend950-simulation',
-  'ascend950-device-profiling',
-  'harness-new-project',
-  'harness-onboard',
-  'harness-resume',
-  'harness-prepare-environment',
-  'harness-establish-baseline',
-  'harness-port-baseline',
-  'harness-analysis',
-  'harness-develop',
-  'harness-status',
-  'harness-next',
-  'harness-automatic',
-  'harness-archive-project',
-  'harness-restore-project',
-  'tilelang-ascend-generation',
-  'tilelang-ascend-knowledge',
-  'ascend-roofline',
-]);
+export const SKILL_NAMES = ALL_SKILL_NAMES;
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_ASSETS_ROOT = path.join(PACKAGE_ROOT, 'assets');
@@ -370,12 +374,12 @@ export function collectInventory(skillsSourceDir, skillNames, layout) {
   return files;
 }
 
-export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageInfo()) {
+export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageInfo(), selection = null) {
   const digests = {};
   for (const key of Object.keys(filesMap).sort()) {
     digests[key] = sha256(filesMap[key]);
   }
-  return {
+  const manifest = {
     schema: MANIFEST_SCHEMA_V2,
     package_name: pkgInfo.name,
     package_version: pkgInfo.version,
@@ -386,6 +390,11 @@ export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageI
     files: digests,
     entry_sha256: sha256(Buffer.from(normalizeEol(entryText).trim(), 'utf8')),
   };
+  if (selection && Array.isArray(selection.targets) && selection.targets.length > 0) {
+    manifest.targets = [...selection.targets];
+    manifest.with_autopilot = Boolean(selection.withAutopilot);
+  }
+  return manifest;
 }
 
 export function parseManifest(rawManifest, fallbackLayout = getHostLayout(HOSTS.codex, 'local')) {
@@ -456,18 +465,35 @@ export function installWorkspace({
   scope = 'local',
   homeDir = os.homedir(),
   host = HOSTS.codex,
+  packageRoot = PACKAGE_ROOT,
   assetsRoot = DEFAULT_ASSETS_ROOT,
-  skillNames = SKILL_NAMES,
+  targets,
+  withAutopilot = false,
+  skillNames,
   checkOnly = false,
   packageInfo = getPackageInfo(),
   atomicWriter = atomicWrite,
 }) {
   const layout = ensureLayout(host, scope);
   const root = resolveBaseRoot({ scope: layout.scope, workspace, homeDir });
+  let effectiveSkillNames;
+  let selection = null;
+  if (skillNames !== undefined) {
+    effectiveSkillNames = skillNames;
+  } else {
+    const resolved = resolveSkillNames({
+      targets: targets ?? [DEFAULT_TARGET],
+      withAutopilot: Boolean(withAutopilot),
+      packageRoot,
+      assetsRoot,
+    });
+    effectiveSkillNames = resolved.skillNames;
+    selection = { targets: resolved.targets, withAutopilot: resolved.withAutopilot };
+  }
   const skillsSourceDir = path.join(assetsRoot, 'skills');
   const entryText = loadSourceEntry(assetsRoot, layout);
-  const filesMap = collectInventory(skillsSourceDir, skillNames, layout);
-  const expectedManifest = buildManifest(filesMap, entryText, layout, packageInfo);
+  const filesMap = collectInventory(skillsSourceDir, effectiveSkillNames, layout);
+  const expectedManifest = buildManifest(filesMap, entryText, layout, packageInfo, selection);
 
   // Validate symlinks and conflicts BEFORE writing anything.
   assertNoSymlinkPath(
@@ -476,7 +502,7 @@ export function installWorkspace({
     'source-linked development workspace: update assets/skills directly or install into a separate workspace',
   );
   const pendingSkills = [];
-  for (const name of skillNames) {
+  for (const name of effectiveSkillNames) {
     const relSkillDir = `${layout.skillsDir}/${name}`;
     const destDir = path.join(root, ...relSkillDir.split('/'));
     const stat = lstatIfExists(destDir);
@@ -529,9 +555,12 @@ export function installWorkspace({
       status: pendingSkills.length > 0 ? 'ready' : 'already_installed',
       scope: layout.scope,
       host: layout.id,
+      targets: selection ? selection.targets : null,
+      with_autopilot: selection ? selection.withAutopilot : null,
       install_root: root,
       skills_dir: path.join(root, ...layout.skillsDir.split('/')),
       instruction_file: instructionPath,
+      selected_skills: effectiveSkillNames,
       installed_skills: pendingSkills,
     };
   }
@@ -564,9 +593,12 @@ export function installWorkspace({
       status: pendingSkills.length > 0 ? 'installed' : 'already_installed',
       scope: layout.scope,
       host: layout.id,
+      targets: selection ? selection.targets : null,
+      with_autopilot: selection ? selection.withAutopilot : null,
       install_root: root,
       skills_dir: path.join(root, ...layout.skillsDir.split('/')),
       instruction_file: instructionPath,
+      selected_skills: effectiveSkillNames,
       installed_skills: pendingSkills,
       manifest_path: manifestPath,
     };
@@ -578,8 +610,11 @@ export function prepareUpgrade({
   scope = 'local',
   homeDir = os.homedir(),
   host = HOSTS.codex,
+  packageRoot = PACKAGE_ROOT,
   assetsRoot = DEFAULT_ASSETS_ROOT,
-  skillNames = SKILL_NAMES,
+  targets,
+  withAutopilot,
+  skillNames,
   packageInfo = getPackageInfo(),
 }) {
   const layout = ensureLayout(host, scope);
@@ -593,10 +628,26 @@ export function prepareUpgrade({
   const beforeManifest = beforeParsed.raw;
   const effectiveLayout = beforeParsed.layout;
 
+  let effectiveSkillNames;
+  let selection = null;
+  if (skillNames !== undefined) {
+    effectiveSkillNames = skillNames;
+  } else {
+    const priorSelection = inferSelectionFromManifest(beforeManifest);
+    const resolved = resolveSkillNames({
+      targets: targets !== undefined ? targets : priorSelection.targets,
+      withAutopilot: withAutopilot !== undefined ? Boolean(withAutopilot) : priorSelection.withAutopilot,
+      packageRoot,
+      assetsRoot,
+    });
+    effectiveSkillNames = resolved.skillNames;
+    selection = { targets: resolved.targets, withAutopilot: resolved.withAutopilot };
+  }
+
   const skillsSourceDir = path.join(assetsRoot, 'skills');
   const entryText = loadSourceEntry(assetsRoot, effectiveLayout);
-  const filesMap = collectInventory(skillsSourceDir, skillNames, effectiveLayout);
-  const afterManifest = buildManifest(filesMap, entryText, effectiveLayout, packageInfo);
+  const filesMap = collectInventory(skillsSourceDir, effectiveSkillNames, effectiveLayout);
+  const afterManifest = buildManifest(filesMap, entryText, effectiveLayout, packageInfo, selection);
 
   const operations = [];
   const allPaths = Array.from(
@@ -765,8 +816,11 @@ export function applyUpgrade({
   homeDir = os.homedir(),
   host = HOSTS.codex,
   planId,
+  packageRoot = PACKAGE_ROOT,
   assetsRoot = DEFAULT_ASSETS_ROOT,
-  skillNames = SKILL_NAMES,
+  targets,
+  withAutopilot,
+  skillNames,
   packageInfo = getPackageInfo(),
   atomicWriter = atomicWrite,
 }) {
@@ -778,7 +832,10 @@ export function applyUpgrade({
       scope: layout.scope,
       homeDir: root,
       host: layout,
+      packageRoot,
       assetsRoot,
+      targets,
+      withAutopilot,
       skillNames,
       packageInfo,
     });
@@ -1053,7 +1110,7 @@ function detectPython() {
         available: true,
         command: candidate.display,
         version: `${match[1]}.${match[2]}.${match[3]}`,
-        supported: major > 3 || minor >= 9,
+        supported: major > 3 || minor >= 10,
       };
     }
   }
@@ -1123,9 +1180,10 @@ function checkWorkspaceGitIgnore(dir) {
   };
 }
 
-function inspectLayout(root, layout, assetsRoot, skillNames, packageInfo) {
+function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packageInfo) {
   const skillsDirPath = path.join(root, ...layout.skillsDir.split('/'));
-  const hasSymlinkedSkill = skillNames.some((name) => {
+  const symlinkCandidates = skillNames ?? ALL_SKILL_NAMES;
+  const hasSymlinkedSkill = symlinkCandidates.some((name) => {
     const st = lstatIfExists(path.join(skillsDirPath, name));
     return Boolean(st && st.isSymbolicLink());
   });
@@ -1233,10 +1291,25 @@ function inspectLayout(root, layout, assetsRoot, skillNames, packageInfo) {
   }
 
   let upgradeAvailable = false;
+  let selection = null;
   try {
-    const currentFiles = collectInventory(path.join(assetsRoot, 'skills'), skillNames, effectiveLayout);
+    let compareSkills;
+    if (skillNames !== undefined) {
+      compareSkills = skillNames;
+    } else {
+      const inferred = inferSelectionFromManifest(parsed.raw);
+      const resolved = resolveSkillNames({
+        targets: inferred.targets,
+        withAutopilot: inferred.withAutopilot,
+        packageRoot,
+        assetsRoot,
+      });
+      compareSkills = resolved.skillNames;
+      selection = { targets: resolved.targets, withAutopilot: resolved.withAutopilot };
+    }
+    const currentFiles = collectInventory(path.join(assetsRoot, 'skills'), compareSkills, effectiveLayout);
     const currentEntry = loadSourceEntry(assetsRoot, effectiveLayout);
-    const expectedManifest = buildManifest(currentFiles, currentEntry, effectiveLayout, packageInfo);
+    const expectedManifest = buildManifest(currentFiles, currentEntry, effectiveLayout, packageInfo, selection);
     const scopeFlag = effectiveLayout.scope === 'global' ? '--global' : '--local';
     if (!sameManagedContent(parsed, expectedManifest)) {
       upgradeAvailable = true;
@@ -1255,6 +1328,10 @@ function inspectLayout(root, layout, assetsRoot, skillNames, packageInfo) {
   return {
     scope: effectiveLayout.scope,
     host: effectiveLayout.id,
+    targets: Array.isArray(parsed.raw.targets) ? parsed.raw.targets : (selection ? selection.targets : null),
+    with_autopilot: typeof parsed.raw.with_autopilot === 'boolean'
+      ? parsed.raw.with_autopilot
+      : (selection ? selection.withAutopilot : null),
     install_root: root,
     skills_dir: effectiveLayout.skillsDir,
     instruction_file: effectiveLayout.instructionFile,
@@ -1277,8 +1354,9 @@ export function doctorWorkspace({
   scope = 'local',
   homeDir = os.homedir(),
   host = null,
+  packageRoot = PACKAGE_ROOT,
   assetsRoot = DEFAULT_ASSETS_ROOT,
-  skillNames = SKILL_NAMES,
+  skillNames,
   packageInfo = getPackageInfo(),
 }) {
   const nodeMajor = Number(process.versions.node.split('.')[0]);
@@ -1291,10 +1369,10 @@ export function doctorWorkspace({
   }
   if (!python.available) {
     warnings.push(
-      'Python 3 not found in PATH; install Python 3.9+ locally to run bundled skill control scripts (projectctl.py / searchctl.py)',
+      'Python 3 not found in PATH; install Python 3.10+ to run the tl-harness core toolkit and optional autopilot scripts',
     );
   } else if (!python.supported) {
-    warnings.push(`Python 3.9+ recommended for skill scripts (found ${python.version})`);
+    warnings.push(`Python 3.10+ recommended for tl-harness (found ${python.version})`);
   }
 
   const scopesToCheck = scope === 'auto' ? ['local', 'global'] : [normalizeScope(scope)];
@@ -1316,7 +1394,7 @@ export function doctorWorkspace({
     const baseRoot = currentScope === 'global' ? globalRoot : localRoot;
     if (host) {
       const layout = ensureLayout(host, currentScope);
-      const inspected = inspectLayout(baseRoot, layout, assetsRoot, skillNames, packageInfo);
+      const inspected = inspectLayout(baseRoot, layout, packageRoot, assetsRoot, skillNames, packageInfo);
       if (scope !== 'auto' || inspected.mode !== 'not_installed') {
         installations.push(inspected);
       }
@@ -1324,11 +1402,11 @@ export function doctorWorkspace({
       const discovered = discoverInstallations(baseRoot, currentScope);
       if (discovered.length > 0) {
         for (const item of discovered) {
-          installations.push(inspectLayout(baseRoot, item.layout, assetsRoot, skillNames, packageInfo));
+          installations.push(inspectLayout(baseRoot, item.layout, packageRoot, assetsRoot, skillNames, packageInfo));
         }
       } else if (currentScope === 'local') {
         for (const layout of getLayoutRoots('local')) {
-          const candidate = inspectLayout(baseRoot, layout, assetsRoot, skillNames, packageInfo);
+          const candidate = inspectLayout(baseRoot, layout, packageRoot, assetsRoot, skillNames, packageInfo);
           if (candidate.mode === 'source_linked_dev') {
             installations.push(candidate);
           }

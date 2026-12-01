@@ -21,7 +21,7 @@ function colorsEnabled(stdout) {
 export function renderBanner(pkg, stdout = process.stdout) {
   const c = makeColors(colorsEnabled(stdout));
   const title = `TileLang Harness v${pkg.version}`;
-  const subtitle = 'Ascend NPU TileLang Operator Harness Installer';
+  const subtitle = 'Multi-Backend TileLang Kernel Optimization Harness';
   const width = Math.max(title.length, subtitle.length) + 4;
   const top = `╭${'─'.repeat(width)}╮`;
   const bottom = `╰${'─'.repeat(width)}╯`;

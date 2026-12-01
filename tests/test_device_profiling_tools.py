@@ -229,7 +229,10 @@ class InstalledDeviceProfilingSkillTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             proc = subprocess.run(
-                ["node", str(ROOT / "bin" / "tilelang-harness.js"), "init", "--local", "--dir", str(workspace)],
+                [
+                    "node", str(ROOT / "bin" / "tilelang-harness.js"), "init",
+                    "--local", "--dir", str(workspace), "--target", "ascend", "--with-autopilot",
+                ],
                 cwd=workspace,
                 capture_output=True,
                 text=True,

@@ -8,14 +8,18 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
+  AUTOPILOT_SKILL_NAMES,
+  CORE_SKILL_NAMES,
   END_MARKER,
   MANIFEST_SCHEMA_V1,
   MANIFEST_SCHEMA_V2,
   SKILL_NAMES,
   START_MARKER,
+  TARGET_SKILL_MAP,
   adoptLegacy,
   applyUpgrade,
   atomicWrite,
+  discoverTargets,
   doctorWorkspace,
   encodeCanonicalJson,
   installWorkspace,
@@ -340,8 +344,8 @@ test('source-linked dev workspace rejects install before writing manifest', () =
     const target = path.join(linked, '.agents/skills');
     fs.mkdirSync(target, { recursive: true });
     fs.symlinkSync(
-      path.join(REPO_ROOT, 'assets/skills', SKILL_NAMES[0]),
-      path.join(target, SKILL_NAMES[0]),
+      path.join(REPO_ROOT, 'assets/skills', CORE_SKILL_NAMES[0]),
+      path.join(target, CORE_SKILL_NAMES[0]),
       'dir',
     );
     assert.throws(
@@ -401,9 +405,11 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
   assert.equal(resolveHost('generic').id, 'agent');
   assert.throws(() => parseHostList(['codex,agent']), /conflicting hosts/);
 
-  // 1. Codex + Claude Code coexist cleanly in the same workspace.
+  // 1. Codex + Claude Code coexist cleanly in the same workspace (with --with-autopilot to verify full rewriting).
   await withTempDir(async (tmp) => {
-    const res = await runCliInProcess(['init', '--workspace', tmp, '--host', 'codex,claude-code', '--json']);
+    const res = await runCliInProcess([
+      'init', '--workspace', tmp, '--host', 'codex,claude-code', '--target', 'ascend', '--with-autopilot', '--json',
+    ]);
     assert.equal(res.code, 0, res.stderr);
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.length, 2);
@@ -411,10 +417,10 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     assert.equal(fs.readdirSync(path.join(tmp, '.agents/skills')).length, SKILL_NAMES.length);
     assert.equal(fs.readdirSync(path.join(tmp, '.claude/skills')).length, SKILL_NAMES.length);
 
-    // Claude Code entry and skill docs rewrite .agents/skills/harness-* -> .claude/skills/harness-*
+    // Claude Code entry and skill docs rewrite managed .agents/skills/* paths to .claude/skills/*.
     const claudeMd = fs.readFileSync(path.join(tmp, 'CLAUDE.md'), 'utf8');
-    assert.match(claudeMd, /\.claude\/skills\/harness-new-project\/references\/project-management\.md/);
-    assert.doesNotMatch(claudeMd, /\.agents\/skills\/harness-/);
+    assert.match(claudeMd, /\.claude\/skills\/tilelang-optimize\/SKILL\.md/);
+    assert.doesNotMatch(claudeMd, /\.agents\/skills\/tilelang-optimize/);
 
     const claudeSearchDoc = fs.readFileSync(
       path.join(tmp, '.claude/skills/harness-resume/references/search-knowledge.md'),
@@ -443,7 +449,7 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     assert.match(ambig.stderr, /multiple local installations detected/);
   });
 
-  // 2. Antigravity and generic .agent each install cleanly.
+  // 2. Antigravity and generic .agent each install cleanly (default lean install).
   await withTempDir(async (tmp) => {
     const res = await runCliInProcess(['init', '--workspace', tmp, '--host', 'antigravity']);
     assert.equal(res.code, 0, res.stderr);
@@ -451,14 +457,16 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     assert.equal(manifest.schema, MANIFEST_SCHEMA_V2);
     assert.equal(manifest.host, 'antigravity');
     assert.equal(manifest.skills_dir, '.agents/skills');
+    assert.deepEqual(manifest.targets, ['cpu']);
+    assert.equal(manifest.with_autopilot, false);
   });
 
   await withTempDir(async (tmp) => {
     const res = await runCliInProcess(['init', '--workspace', tmp, '--host', '.agent']);
     assert.equal(res.code, 0, res.stderr);
-    assert.equal(fs.readdirSync(path.join(tmp, '.agent/skills')).length, SKILL_NAMES.length);
+    assert.deepEqual(fs.readdirSync(path.join(tmp, '.agent/skills')).sort(), [...CORE_SKILL_NAMES].sort());
     const agentsMd = fs.readFileSync(path.join(tmp, 'AGENTS.md'), 'utf8');
-    assert.match(agentsMd, /\.agent\/skills\/harness-new-project\/references\/project-management\.md/);
+    assert.match(agentsMd, /\.agent\/skills\/tilelang-optimize\/SKILL\.md/);
     const manifest = JSON.parse(fs.readFileSync(path.join(tmp, '.agent/.harness/manifest.json'), 'utf8'));
     assert.equal(manifest.host, 'agent');
     assert.equal(manifest.skills_dir, '.agent/skills');
@@ -521,18 +529,18 @@ test('uninstall removes only managed files and Harness block, preserving user da
     fs.writeFileSync(path.join(workspace, '.workspace/my-op/STATE.md'), 'active work', 'utf8');
 
     installWorkspace({ workspace, host: HOSTS['claude-code'] });
-    const extraUserFile = path.join(workspace, '.claude/skills/harness-develop/my-notes.md');
+    const extraUserFile = path.join(workspace, '.claude/skills/tilelang-optimize/my-notes.md');
     fs.writeFileSync(extraUserFile, 'custom notes', 'utf8');
 
     // Dry-run makes no changes.
     const dry = uninstallWorkspace({ workspace, host: HOSTS['claude-code'], dryRun: true });
     assert.equal(dry.status, 'dry_run');
-    assert.ok(dry.files_to_remove.length > 10);
+    assert.equal(dry.files_to_remove.length, CORE_SKILL_NAMES.length);
     assert.equal(dry.instruction_action, 'strip_block');
     assert.equal(fs.existsSync(path.join(workspace, '.claude/.harness/manifest.json')), true);
 
     // Modifying a managed file blocks uninstall unless --force.
-    const managedSkill = path.join(workspace, '.claude/skills/harness-status/SKILL.md');
+    const managedSkill = path.join(workspace, '.claude/skills/tilelang-optimize/SKILL.md');
     const originalSkill = fs.readFileSync(managedSkill);
     fs.writeFileSync(managedSkill, 'edited by user', 'utf8');
     assert.throws(
@@ -587,13 +595,26 @@ test('packed npm tarball initializes, doctors, and uninstalls in an isolated dir
     const packedBin = path.join(unpackDir, 'package', 'bin', 'tilelang-harness.js');
     assert.equal(fs.existsSync(packedBin), true);
 
+    const targetsRes = spawnSync(
+      process.execPath,
+      [packedBin, 'targets', '--json'],
+      { cwd: workspace, encoding: 'utf8' },
+    );
+    assert.equal(targetsRes.status, 0, targetsRes.stderr);
+    const packedTargets = JSON.parse(targetsRes.stdout);
+    assert.ok(packedTargets.some((t) => t.name === 'cpu' && t.status === 'active'));
+    assert.ok(packedTargets.some((t) => t.name === 'cuda' && t.status === 'placeholder'));
+
     const initRes = spawnSync(
       process.execPath,
       [packedBin, 'init', '--workspace', workspace, '--host', 'claude-code'],
       { cwd: workspace, encoding: 'utf8' },
     );
     assert.equal(initRes.status, 0, initRes.stderr);
-    assert.equal(fs.readdirSync(path.join(workspace, '.claude/skills')).length, SKILL_NAMES.length);
+    assert.deepEqual(
+      fs.readdirSync(path.join(workspace, '.claude/skills')).sort(),
+      [...CORE_SKILL_NAMES].sort(),
+    );
 
     const doctorRes = spawnSync(
       process.execPath,
@@ -680,7 +701,7 @@ test('global install supports all 4 hosts simultaneously, rewrites ~/ paths, and
     fs.writeFileSync(path.join(fakeHome, '.codex/config.toml'), 'model = "o3"\n', 'utf8');
 
     const initRes = await runCliInProcess(
-      ['init', '--global', '--host', 'codex,antigravity,claude-code,agent', '--json'],
+      ['init', '--global', '--host', 'codex,antigravity,claude-code,agent', '--target', 'ascend', '--with-autopilot', '--json'],
       { homeDir: fakeHome },
     );
     assert.equal(initRes.code, 0, initRes.stderr);
@@ -695,19 +716,19 @@ test('global install supports all 4 hosts simultaneously, rewrites ~/ paths, and
 
     assert.match(
       fs.readFileSync(path.join(fakeHome, '.codex/AGENTS.md'), 'utf8'),
-      /~\/\.codex\/skills\/harness-new-project\/references\/project-management\.md/,
+      /~\/\.codex\/skills\/tilelang-optimize\/SKILL\.md/,
     );
     assert.match(
       fs.readFileSync(path.join(fakeHome, '.gemini/GEMINI.md'), 'utf8'),
-      /~\/\.gemini\/config\/skills\/harness-new-project\/references\/project-management\.md/,
+      /~\/\.gemini\/config\/skills\/tilelang-optimize\/SKILL\.md/,
     );
     assert.match(
       fs.readFileSync(path.join(fakeHome, '.claude/CLAUDE.md'), 'utf8'),
-      /~\/\.claude\/skills\/harness-new-project\/references\/project-management\.md/,
+      /~\/\.claude\/skills\/tilelang-optimize\/SKILL\.md/,
     );
     assert.match(
       fs.readFileSync(path.join(fakeHome, '.agent/AGENTS.md'), 'utf8'),
-      /~\/\.agent\/skills\/harness-new-project\/references\/project-management\.md/,
+      /~\/\.agent\/skills\/tilelang-optimize\/SKILL\.md/,
     );
 
     // Bundled script docs point to ~/ global skills while keeping external TileLang references untouched.
@@ -829,8 +850,121 @@ test('interactive TTY bare wizard defaults to global scope and installs without 
     assert.match(stdoutText, /TileLang Harness/);
     assert.match(stdoutText, /Scope:.*Global/);
     assert.match(stdoutText, /Hosts:.*Codex, Claude Code/);
-    assert.equal(fs.readdirSync(path.join(fakeHome, '.codex/skills')).length, SKILL_NAMES.length);
-    assert.equal(fs.readdirSync(path.join(fakeHome, '.claude/skills')).length, SKILL_NAMES.length);
+    assert.deepEqual(
+      fs.readdirSync(path.join(fakeHome, '.codex/skills')).sort(),
+      [...CORE_SKILL_NAMES].sort(),
+    );
+    assert.deepEqual(
+      fs.readdirSync(path.join(fakeHome, '.claude/skills')).sort(),
+      [...CORE_SKILL_NAMES].sort(),
+    );
+  });
+});
+
+test('default lean install (--target cpu) installs only Layer 1 skills with zero Ascend or Layer 2 files', async () => {
+  await withTempDir(async (tmp) => {
+    const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.targets, ['cpu']);
+    assert.equal(parsed.with_autopilot, false);
+
+    const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
+    assert.deepEqual(installed, [...CORE_SKILL_NAMES].sort());
+    assert.equal(installed.some((s) => s.includes('ascend')), false);
+    assert.equal(installed.some((s) => s.startsWith('harness-')), false);
+
+    // Doctor reports lean install healthy with no spurious upgrade warning.
+    const doc = await runCliInProcess(['doctor', '--local', '--dir', tmp, '--json']);
+    assert.equal(doc.code, 0, doc.stderr);
+    const report = JSON.parse(doc.stdout);
+    assert.equal(report.ok, true);
+    assert.equal(report.installations[0].upgrade_available, false);
+    assert.deepEqual(report.installations[0].targets, ['cpu']);
+    assert.equal(report.installations[0].with_autopilot, false);
+  });
+});
+
+test('--target ascend installs core + Ascend target skills without Layer 2 autopilot', async () => {
+  await withTempDir(async (tmp) => {
+    const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--target', 'cpu,ascend', '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.targets, ['cpu', 'ascend']);
+    assert.equal(parsed.with_autopilot, false);
+
+    const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
+    const expected = [...CORE_SKILL_NAMES, ...TARGET_SKILL_MAP.ascend].sort();
+    assert.deepEqual(installed, expected);
+    assert.equal(installed.some((s) => s.startsWith('harness-')), false);
+
+    const doc = await runCliInProcess(['doctor', '--local', '--dir', tmp, '--json']);
+    assert.equal(doc.code, 0, doc.stderr);
+    const report = JSON.parse(doc.stdout);
+    assert.equal(report.ok, true);
+    assert.equal(report.installations[0].upgrade_available, false);
+  });
+});
+
+test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-free on default cpu target)', async () => {
+  await withTempDir(async (tmp) => {
+    const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--with-autopilot', '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.targets, ['cpu']);
+    assert.equal(parsed.with_autopilot, true);
+
+    const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
+    const expected = [...CORE_SKILL_NAMES, ...AUTOPILOT_SKILL_NAMES].sort();
+    assert.deepEqual(installed, expected);
+    assert.equal(installed.some((s) => s.includes('ascend')), false);
+
+    // Upgrade can cleanly opt into --target ascend and roll back cleanly.
+    const planRes = await runCliInProcess([
+      'upgrade', '--plan', '--local', '--dir', tmp, '--target', 'cpu,ascend',
+    ]);
+    assert.equal(planRes.code, 0, planRes.stderr);
+    const plan = JSON.parse(planRes.stdout);
+    assert.ok(plan.changes.some((c) => c.path.includes('ascend-roofline/SKILL.md')));
+
+    const applyRes = await runCliInProcess([
+      'upgrade', '--apply', plan.id, '--local', '--dir', tmp, '--target', 'cpu,ascend',
+    ]);
+    assert.equal(applyRes.code, 0, applyRes.stderr);
+    assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend-roofline/SKILL.md')), true);
+
+    const rbRes = await runCliInProcess(['rollback', plan.id, '--local', '--dir', tmp]);
+    assert.equal(rbRes.code, 0, rbRes.stderr);
+    assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend-roofline')), false);
+  });
+});
+
+test('targets command lists active and placeholder targets, and placeholder init fails honestly', async () => {
+  const discovered = discoverTargets();
+  assert.ok(discovered.some((t) => t.name === 'cpu' && t.status === 'active'));
+  assert.ok(discovered.some((t) => t.name === 'ascend' && t.status === 'active'));
+  assert.ok(discovered.some((t) => t.name === 'cuda' && t.status === 'placeholder'));
+  assert.ok(discovered.some((t) => t.name === 'rocm' && t.status === 'placeholder'));
+
+  const jsonRes = await runCliInProcess(['targets', '--json']);
+  assert.equal(jsonRes.code, 0, jsonRes.stderr);
+  const jsonTargets = JSON.parse(jsonRes.stdout);
+  assert.equal(jsonTargets.length, discovered.length);
+
+  const humanRes = await runCliInProcess(['targets']);
+  assert.equal(humanRes.code, 0, humanRes.stderr);
+  assert.match(humanRes.stdout, /cpu\s+\[active\]/);
+  assert.match(humanRes.stdout, /cuda\s+\[placeholder\]/);
+  assert.match(humanRes.stdout, /rocm\s+\[placeholder\]/);
+
+  await withTempDir(async (tmp) => {
+    for (const placeholder of ['cuda', 'rocm']) {
+      const fail = await runCliInProcess(['init', '--local', '--dir', tmp, '--target', placeholder]);
+      assert.notEqual(fail.code, 0);
+      assert.match(fail.stderr, new RegExp(`target "${placeholder}".*placeholder`, 'i'));
+      assert.match(fail.stderr, /docs\/adding-a-target\.md/);
+      assert.equal(fs.existsSync(path.join(tmp, '.agents')), false);
+    }
   });
 });
 
