@@ -26,7 +26,7 @@ Graduate `targets/cuda/` and `targets/rocm/` from `placeholder` to `active` via 
 - Offline parser fixtures and full conformance coverage (`tests/targets/test_target_conformance.py`).
 - Contributions welcome in a single PR—see [Adding a Target](adding-a-target.md).
 
-### 2. CAKE Pre-Compile Verifiers
+### 2. Static Pre-Compile Verifiers
 Add fast, deterministic pre-compile static checks under `verify` so broken or infeasible schedules fail in milliseconds before invoking full backend compilation:
 - On-chip buffer / shared-memory capacity checks across multi-buffering stages.
 - Tile alignment, tail-mask coverage, and basic synchronization hazard checks.

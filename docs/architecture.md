@@ -1,142 +1,224 @@
-# TileLang Harness Architecture
+# TileLang Harness System Architecture
 
-This document defines the layered architecture, target SPI, pluggable knowledge backend, CLI/MCP protocol, and runtime layout of `tile-ai/tilelang-harness`.
-
-See also: [Adding a Target](adding-a-target.md) · [Custom KB](custom-kb.md) · [Roadmap](ROADMAP.md)
-
----
-
-## 1. Three-Layer Architecture & One-Way Dependencies
-
-| Layer | Responsibility | Allowed Dependencies |
-| --- | --- | --- |
-| **0 · Core Toolkit** | Deterministic `eval`, `profile`, `roofline`, `verify`, `kb` (`tl-harness` CLI + Thin MCP) and isolated `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` logging | Python >= 3.10 stdlib + Target SPI (`spi`) + Knowledge protocol (`kb`) |
-| **1 · Ultra-Thin Skills** | Concise (~30–45 line) principle-driven skills (`tilelang-optimize`, `tilelang-distill`) installed via `npx` | Layer 0 CLI/MCP signatures & JSON envelopes |
-| **2 · Optional Autopilot** | Opt-in multi-operator workflow orchestration (`projectctl`, `search@2`, `scheduler`, `control`) under `python/tilelang_harness/autopilot/` + `tilelang-autopilot` skill (`--with-autopilot`) | Layer 0 public operations & shared `.tilelang-harness/<project>/` runtime root |
-
-**Hard boundaries:**
-- **Zero vendor leakage in core**: `python/tilelang_harness/` and target-agnostic `knowledge/` MUST NEVER import vendor SDKs or hardcode hardware-specific assumptions. All device adapters, hardware catalogs, profilers, target skills, examples, and micro-architecture cards live inside `targets/<name>/`.
-- **Zero ceremony by default**: Layer 0 requires no upfront `project.json` or mandatory Markdown forms; runtime outputs are created lazily under `.tilelang-harness/<project>/`.
-- **Declarative discovery**: Target discovery reads `targets/<slug>/target.json` without executing adapter code. Only `spi.load_target(name)` imports an explicitly requested active adapter.
-- **Strictly opt-in Layer 2**: Layer 0 MUST NEVER import `autopilot/`. All five Layer 0 primitives work identically when autopilot is unused.
+> **Language**: **English** · [简体中文](architecture.zh-CN.md)  
+> **Related Docs**: [README (EN)](../README.md) · [README (中文)](../README.zh-CN.md) · [Adding a Target](adding-a-target.md) · [Custom KB Guide](custom-kb.md) · [Roadmap](ROADMAP.md)
 
 ---
 
-## 2. Repository Layout
+## 1. Problem Statement & Design Goals
 
-```text
-python/tilelang_harness/
-├── spi/           # TargetManifest, protocols, filesystem & entry-point discovery
-├── core/          # Five deterministic operations + append-only history logger
-├── kb/            # KnowledgeBackend protocol, LocalMarkdownKB, plugin registry
-├── autopilot/     # Opt-in Layer 2 project/search/scheduler/control orchestration
-├── cli.py         # `tl-harness` / `python -m tilelang_harness` entry point
-└── mcp.py         # Thin stdio JSON-RPC 2.0 MCP server over Layer 0
+### 1.1 Core Engineering Challenges
 
-targets/
-├── cpu/           # Active zero-dependency reference & CI target
-├── ascend/        # Active Huawei Ascend NPU target pack (adapter, hardware, knowledge, skills, examples)
-├── cuda/          # Placeholder community slot
-├── rocm/          # Placeholder community slot
-└── _template/     # Starter scaffold (ignored by discovery)
+Developing and optimizing high-performance kernels with [TileLang](https://github.com/tile-ai/tilelang) on modern heterogeneous accelerators (GPUs / NPUs) typically spans dozens of "analyze–edit–verify–attribute" iterations. Whether driven by human kernel engineers or Coding Agents, long-horizon kernel development consistently faces four systemic risks:
 
-knowledge/         # Target-agnostic foundations, operator-family playbooks, templates
-assets/skills/     # Core Layer 1 skills (tilelang-optimize, tilelang-distill) + opt-in tilelang-autopilot
-src/ & bin/        # Node.js `npx` multi-host skill installer & doctor CLI
-docs/              # architecture.md, adding-a-target.md, custom-kb.md, ROADMAP.md
-tests/             # Node CLI tests + Python core, kb, target conformance, and autopilot suites
-```
+1. **Baseline & Truth Drift**
+   - Unclear task boundaries before coding begins—such as dynamic-shape compilation and execution semantics, unaligned tail rules, output-buffer initialization conventions under real end-to-end network execution, error tolerances, and timing scope;
+   - Unintended edits to benchmark scripts, reference implementations, or tolerances mid-tuning that silently invalidate comparisons across candidates;
+   - Performance measurements missing cache flushes, clock-stability checks, or paired sampling—or invalid candidates entering timing comparisons before passing full correctness verification;
+   - Silent execution fallbacks off the intended accelerator path (e.g., to host CPU or unintended fallback units) that violate semantic or timing boundaries.
+2. **Direction & Search Drift**
+   - Tuning without deterministic roofline ceilings (compute vs. memory bounds), leading to wasted cycles on non-bottleneck parameters;
+   - Raw hardware profiler outputs that are multi-hundred-MB and vendor-specific, making it difficult for agents to consume directly or trace hardware stalls and pipeline bubbles back to source lines;
+   - Lack of structured experiment records across sessions or agent handoffs, causing repeated exploration of already-falsified micro-architecture dead ends.
+3. **Multi-Operator Concurrency Collisions & Large-Scale Knowledge Management**
+   - Developing multiple operators concurrently in a single repository with multiple parallel agents quickly causes artifact overwrites, interleaved logs, and git pollution without a unified isolated runtime root;
+   - As hardware micro-architecture knowledge scales across chip generations and compiler releases, lightweight repository-local Markdown scanning cannot handle vector embeddings, semantic retrieval, or lifecycle governance; teams must be able to plug in their own knowledge bases seamlessly.
+4. **Execution Gap Between Local Agents and Remote Multi-Hardware Environments**
+   - Real engineering teams frequently run Coding Agents locally while targeting multiple remote accelerator hosts or containers;
+   - Ad-hoc SSH command chaining leads to broken environment activation, multi-job device contention, orphaned remote processes on disconnect, and oversized build/profiler logs flooding the agent context.
 
----
+### 1.2 Architectural Principles
 
-## 3. Layer 0 CLI & Thin MCP Specification
-
-The Python Layer 0 CLI entry point is `tl-harness` (also invocable as `python -m tilelang_harness`), avoiding `$PATH` collision with the Node `npx` installer (`tilelang-harness`). Start the stdio JSON-RPC 2.0 MCP server via `tl-harness mcp`.
-
-Each CLI flag maps directly to its `snake_case` MCP argument (`-` -> `_`); file paths travel as strings. Every command requires `--target NAME`, accepts optional `--project SLUG` (`TILELANG_HARNESS_PROJECT`, default `_adhoc`) and `--run SLUG` (`TILELANG_HARNESS_RUN`, default per-process ID such as `YYYYMMDDTHHMMSSZ-p<pid>`), and appends by default to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (overridable via `--history PATH` or `TILELANG_HARNESS_HISTORY`; disable with `--no-history` or MCP `history: null`). `--fn` is an importable `module:callable` taking zero arguments.
-
-| CLI Syntax (`tl-harness <verb> ...`) | MCP Tool | Canonical `result` Payload |
-| --- | --- | --- |
-| `eval --target NAME --fn REF [--warmup 3] [--repeats 10]` | `tilelang_harness_eval` | `{"backend":"cpu","unit":"ms","warmup":3,"repeats":10,"samples_ms":[...],"median_ms":...,"mean_ms":...,"min_ms":...,"max_ms":...}` |
-| `profile --target NAME --fn REF [--output-dir DIR]` | `tilelang_harness_profile` | Backend profile report dict (e.g. `{"backend":"cpu","top_functions":[...]}`) |
-| `roofline --target NAME --device ID --ops N --bytes-moved N --duration-ms MS [--dtype fp32] [--engine default]` | `tilelang_harness_roofline` | `{"device":...,"dtype":...,"engine":...,"arithmetic_intensity":...,"achieved_gflops":...,"achieved_gbps":...,"mfu_percent":...,"bwu_percent":...,"bottleneck":"compute"\|"memory","nominal":bool}` |
-| `verify --target NAME (--actual PATH --expected PATH [--rtol 1e-3] [--atol 1e-3] \| --env-only)` | `tilelang_harness_verify` | Output check: `{"ok":bool,"max_abs_err":...,"max_rel_err":...,"checked_elements":N,"rtol":...,"atol":...,"reason":str\|null}` (or env check dict for `--env-only`) |
-| `kb --target NAME [--query TEXT] [--read CARD_ID] [--distill JSON_OR_@FILE] [--kb-backend SPEC] [--limit N]` | `tilelang_harness_kb` | Retrieval: `{"backend":str,"paths":[...],"items":[...],"content":str\|null}` · Distill: `{"backend":str,"distilled":{...}}` |
-
-All five CLI commands and MCP tools emit the exact same single JSON envelope:
-
-```json
-{"operation":"kb","target":"cpu","ok":true,"result":{"backend":"local","paths":[],"items":[],"content":null},"error":null}
-```
-
-- Execution or capability errors return `ok: false`, `result: null`, `error: "<message>"`, and a non-zero CLI exit code.
-- A completed `verify` comparison that fails tolerance preserves metrics in `result` with both `ok` flags set to `false` and `error: null`.
-- Non-finite floats (`NaN`, `Inf`) serialize as JSON `null`.
-- Thin MCP tools invoke the exact same Layer 0 functions and JSON encoder as the CLI (zero duplicated business logic).
+1. **Hard Invariants, Soft Exploration Guidance**: Enforce the four physical guardrails deterministically in code—exam integrity, accuracy-before-timing gates, fair paired timing, and fallback detection—while leaving optimization strategy, edit granularity, and iteration cadence to the model.
+2. **RSI-Aware Elastic Constraints**: Account for continuous capability improvements in foundation models (Recursive Self-Improvement) through a dual-gear structure—always-on physical truth and observability underneath, strictly opt-in procedural workflow control on top—so rigid static processes never cap stronger models.
+3. **Decouple In-Process Evaluation from Offline Analysis**: Keep correctness checks, device timing, and raw profiler capture inside the target operator's native Python process operating directly on live device tensors; isolate theoretical roofline modeling, large trace parsing, and knowledge operations into pure-CPU stateless offline tools.
+4. **Zero Vendor Leakage & Honest Backend Matrix**: Keep the core engine and shared knowledge base completely free of vendor SDK imports and hardware assumptions. Integrate every accelerator through the Hardware Abstraction Layer, and keep unverified backends strictly as `placeholder` slots.
+5. **Single Isolated Runtime Root & Modular Extensibility**: Consolidate all runtime artifacts under `.tilelang-harness/<project>/`, keeping knowledge backends, hardware backend packs, strict orchestration, and remote execution transport cleanly decoupled and opt-in.
 
 ---
 
-## 4. Target Manifest & SPI (`tilelang-harness/target@1`)
+## 2. System Architecture Overview
 
-Each backend is declared by `targets/<slug>/target.json` (UTF-8 JSON object; unknown and duplicate keys are rejected):
+![TileLang Harness Layered Architecture](figures/fig1_system_architecture.svg)
 
-| Field | Contract |
-| --- | --- |
-| `schema` | Required literal `"tilelang-harness/target@1"` |
-| `name` | Required slug matching `^[a-z][a-z0-9_-]*$` |
-| `display_name` | Required non-blank string |
-| `status` | Required `"active"` or `"placeholder"` |
-| `adapter` | Active: `"relative/file.py:factory"` (no `..`) or `"pkg.mod:factory"`. Placeholder: `null` or omitted. |
-| `capabilities` | Optional array subset of `measure`, `profile`, `roofline`, `verify`, `knowledge` (deduped in order). |
-| `hardware_catalog`, `knowledge_dir` | Optional relative path strings (resolved from manifest root) or `null`. |
-| `description` | Optional string (default `""`). |
+As shown in Figure 1, TileLang Harness is organized into four clean, top-down architectural tiers with strict one-way dependencies. The remainder of this specification follows the exact top-down tier order:
 
-Discovery rules:
-- Directories starting with `_` (such as `targets/_template/`) are ignored.
-- Filesystem targets take precedence over `tilelang_harness.targets` Python entry points.
-- Loading a `placeholder` target raises `ValueError` without importing code.
-- Target packs may also bundle optional `skills/` (installed by `npx ... init --target <slug>`) and `examples/` directories alongside `adapter.py`, `hardware/`, and `knowledge/`. See [Adding a Target](adding-a-target.md) for the full SPI protocol table.
+| Architectural Tier | Logical Responsibilities | Runtime Dependencies | Section |
+| --- | --- | --- | --- |
+| **Workflow & Guidance** | Distributes **Standard Mode** (default light 4-stage workflow) and optional **Autopilot Mode** (strict full-node orchestration) to Coding Agent hosts on demand | Node.js >= 18 (installation & lifecycle only) | Section 3 |
+| **Harness Core** | Target-agnostic engineering infrastructure supporting the workflow, centered on the Anti-Drift Gate Hub: kernel bench helper & template, pure-CPU offline CLI, pluggable knowledge module, and isolated runtime root | Pure Python >= 3.10 stdlib for core & offline CLI; `bench` runs in target operator Python env | Section 4 |
+| **Hardware Abstraction** | Standardizes declarative backend discovery, device runtime primitives (sync, flush, clocks, timing, capture, fallback check), offline profile parsing, and hardware catalogs—guaranteeing zero vendor coupling in Harness Core | Pure Python >= 3.10 stdlib | Section 5 |
+| **Hardware Backends** | Independently evolved accelerator packs under `targets/<name>/` (`ascend` active reference pack, `cuda` and `rocm` community placeholder slots, `_template` onboarding scaffold) | Zero dependencies during discovery; lazy vendor SDK imports inside runtime primitives | Section 5 |
 
 ---
 
-## 5. Pluggable Knowledge Backend (`tilelang_harness.kb`)
+## 3. Workflow & Guidance: Four-Stage Lifecycle and Elastic Constraints
 
-Knowledge retrieval and distillation are decoupled from storage behind the `KnowledgeBackend` protocol (`python/tilelang_harness/kb/protocol.py`), requiring only `search`, `read`, and `distill`:
+![Four-Stage Lifecycle and Dual-Gear Elastic Constraint Model](figures/fig2_lifecycle_and_rsi.svg)
 
-- **Selection precedence**: `--kb-backend` (CLI) / `kb_backend` (MCP) → `TILELANG_HARNESS_KB_BACKEND` → `local`.
-- **`local` (default)**: Scans target-agnostic `knowledge/` (`core/...`), the active target's `knowledge_dir` (`<target>/...`), and optional `TILELANG_HARNESS_KB_DIRS` (`extra/<idx>/...`) without executing adapter code. Distilled cards write lazily to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `.tilelang-harness/<project>/kb-distilled/<target or core>/`.
-- **Custom plugins**: Any `pkg.mod:factory`, `path/to/plugin.py:factory`, or `tilelang_harness.kb_backends` entry point returning a `KnowledgeBackend` (e.g., RAG, vector store, or team wiki).
-- **`none`**: Cleanly disables the built-in KB when an external RAG or Wiki MCP server is attached.
+### 3.1 Natural Four-Stage Lifecycle
 
-See [Custom KB](custom-kb.md) for plugin examples and configuration.
+Kernel development from scoping to delivery naturally follows the four logical stages illustrated in Figure 2(a). Each stage is backed by the Harness Core infrastructure in Section 4 and persists minimal machine-readable checkpoints without mandatory approval forms or heavy process reports:
+
+1. **Stage 1 · Define (Establish Task Boundaries)**
+   - Lock functional semantics, shape contracts and dynamic-shape compilation/execution rules, dtypes and layouts, tolerances, **real end-to-end network output-buffer initialization conventions**, timing boundaries, and target metrics;
+   - Emit a compact `.tilelang-harness/<project>/spec.json` serving as the single semantic ground truth for reference and test construction.
+2. **Stage 2 · Freeze Baseline (Verify Environment & Lock Exam)**
+   - Verify target toolchain and runtime readiness;
+   - Physically separate **Exam Files** (deterministic inputs, independent high-precision reference, tolerance checks, and optional baseline wrapper) from **Candidate Files** (editable TileLang kernel implementations);
+   - Measure the reference baseline via the kernel benchmark script, compute SHA-256 digests over the exam files, and write `.tilelang-harness/<project>/baseline.json`.
+3. **Stage 3 · Iterate (Fast Attribution ↔ Edit ↔ Eval Loop)**
+   - **Anchor & Hypothesize**: Compute compute/memory ceilings with offline `roofline`, optionally consult `kb` for known bottleneck patterns and falsified traps, and form a minimal falsifiable hypothesis;
+   - **Edit & Benchmark In-Process**: Modify the candidate kernel and run the operator benchmark script, automatically passing through exam-hash verification, full accuracy gating, and paired timing with structured logging;
+   - **Offline Attribution**: When measured latency lags the target, trigger raw profiler capture from the same benchmark entry point and inspect compact source-line bottlenecks via offline `profile`, then proceed to the next iteration.
+4. **Stage 4 · Deliver & Distill (Full Verification & Optional Distillation)**
+   - Re-verify across the complete required case matrix and report every case honestly—including regressions slower than baseline, accuracy margins, hardware/toolchain scope, and reproduction commands;
+   - Optionally distill reusable micro-architecture patterns or falsified anti-patterns back into the configured knowledge backend via `kb`.
+
+### 3.2 RSI-Aware Dual-Gear Elastic Constraints
+
+The durability of an Agent Harness depends on how its constraint model scales with **continuously improving foundation models (Recursive Self-Improvement)**, as illustrated in Figure 2(b):
+
+- **Divergent Value of Two Constraint Classes**:
+  - **Rigid procedural control** (mandatory serialized nodes, per-stage approval handoffs, fixed-schema process reports) compensates for weaker models' planning and discipline limits. As foundation models strengthen, rigid procedural overhead yields diminishing returns and becomes a significant token tax and velocity cap;
+  - **Physical truth and hardware observability** (drift-guarded exams and baselines, full accuracy-before-timing gates, fair paired timing, deterministic roofline bounds, and high-signal hardware attribution) act as **positive leverage** for stronger models—enabling faster convergence to hardware limits while guarding against unintended benchmark exploitation.
+- **Dual-Gear Architecture**:
+  - **Standard Mode (Default Light)**: Keeps all physical invariants and offline observability tools always active alongside the natural four-stage lifecycle and compact JSON checkpoints, letting frontier models iterate rapidly within a single session;
+  - **Autopilot Mode (Optional Strict)**: Designed for smaller/faster model fleets or unattended high-volume batch operator pipelines, explicitly enabling mandatory full-node traversal, structured contracts, and search-tree budget control.
+
+### 3.3 Autopilot Mode: Optional Strict Full-Node Orchestration
+
+**Autopilot Mode** (`python/tilelang_harness/autopilot/` and optional skill `tilelang-autopilot`) forms the **strict-constraint gear**, complementing the default lightweight Standard Mode:
+
+- **Mechanism**:
+  - Models kernel development as a controlled state machine and directed dependency queue, **requiring agents to traverse every lifecycle node and submit structured contracts** (project registration, immutable input freezing, candidate identity tracking, search-tree hypotheses and lineage, and separation of task acceptance from best-candidate promotion);
+  - Isolates concurrent code edits in dedicated worktrees and tracks step budgets, resource reservations, and job settlement in a programmatic control ledger for cross-session recovery and reconciliation.
+- **Proven Effectiveness & Trade-Off**:
+  - This strict orchestration model has been **proven effective in long-horizon optimization of complex kernels**—substantially reducing skipped steps, lost context, and evidence drift when using weaker models, making it well suited for **automated pipelines driving many smaller/faster models in parallel to generate operators at scale**;
+  - Its trade-off is **significantly higher token consumption and state-transition overhead**, which slows down interactive frontier exploration by stronger models.
+- **Isolation Boundary**:
+  - Autopilot is a **strictly opt-in module** (`--with-autopilot`) that depends one-way on Harness Core and shares the same `.tilelang-harness/<project>/` directory;
+  - The core bench helper, offline CLIs, and Standard Mode remain completely unaware of and decoupled from Autopilot.
 
 ---
 
-## 6. Unified Runtime Root & Append-Only History (`tilelang-harness/history@1`)
+## 4. Harness Core: Engineering Infrastructure & Toolset
 
-All runtime artifacts default to a single project-scoped directory tree:
+Harness Core provides the target-agnostic engineering infrastructure that powers the four-stage workflow in Section 3. Centered around the Anti-Drift Gate Hub, it comprises four cohesive components matching the four blocks inside Harness Core in Figure 1.
+
+### 4.1 Kernel Bench Helper & Reusable Template (`tilelang_harness.bench`)
+
+In-process execution infrastructure powering Stage 2 (baseline freezing), Stage 3 (per-iteration evaluation and capture), and Stage 4 (full delivery verification). Because accuracy verification, device timing, and profiler capture depend directly on live device tensors, dynamic metadata, and compiler runtime state, evaluation runs inside the target operator's native Python process via a **standard benchmark script template + lightweight Python helper library**, without cross-process tensor serialization:
+
+- **Exam/Candidate Separation & Dual Entry-Point Reuse**
+  - **Exam Files**: Deterministic input generation, independent high-precision reference, error checks, and optional baseline wrapper, frozen via SHA-256 in Stage 2;
+  - **Candidate Files**: Editable TileLang kernel implementation iterated freely during Stage 3;
+  - `tilelang_harness.bench` decomposes exam-hash verification, accuracy gating, paired timing, and auto-logging into composable primitives usable both from standalone `bench_<op>.py` scripts generated from the template and directly inside existing `pytest` suites.
+- **Four-Step Deterministic Gate Pipeline**
+  1. **Exam Digest Check & Graceful Degradation**: `frozen_files` covers only the source and config files defining the exam (never large raw tensor dumps, and never the editable candidate kernel). Ad-hoc runs without a baseline are permitted with a clear warning (`official_comparison: false`, no `best.json` update). If a frozen exam file is modified mid-iteration, the runner **does not hard-abort** (so agents can diagnose or fix buggy test scripts); instead, it **degrades gracefully to an unofficial run**—emitting a prominent warning, stamping `exam_modified: true` and `comparable_to_baseline: false`, and blocking `best.json` promotion until the user explicitly re-freezes the baseline.
+  2. **Network-Aligned Accuracy-Before-Timing Gate**: Rather than hardcoding universal `NaN` buffer pre-fill, the template and `spec.json` guide developers to **initialize output buffers strictly according to real end-to-end network semantics** (preserving zero-init for accumulate/partial-write outputs, while recommending sentinel fill during accuracy checks for full-overwrite outputs to catch unwritten tails). All required cases are verified first—supporting in-place dynamic metadata mutation to validate cache invalidation—and **any single accuracy failure records the failure and exits immediately before timing**.
+  3. **Physics-Safe Timing & On-Demand Profiling**: Only after every required case passes accuracy does the helper invoke the active backend's device runtime primitives for synchronization, cache flushing, clock-stability observation, paired AB/BA timing, and fallback detection. When profiling is requested explicitly, raw profiler artifacts are captured through the same entry point into the active run directory, strictly separated from official timing runs to avoid measurement overhead contamination.
+  4. **Zero-Form Auto-Ledger**: Every run appends a compact structured record to the run ledger and automatically updates `best.json` only when all required cases pass accuracy, no exam drift occurred, full required coverage is met, and performance strictly improves.
+
+### 4.2 Pure-CPU Offline Analysis CLI (`tl-harness`)
+
+Stateless offline tools powering Stage 3 bottleneck attribution and Stage 4 knowledge distillation. All deterministic analysis and knowledge tasks that do not require an accelerator converge into **3 pure Python >= 3.10 stdlib CLI subcommands** sharing one canonical JSON envelope `{"operation", "target", "ok", "result", "error"}`:
+
+| Command | Logical Role | Input / Output Contract | Hardware-Agnostic Boundary |
+| --- | --- | --- | --- |
+| **`tl-harness roofline`** | Deterministic performance ceiling modeling & efficiency calculation | Inputs: target backend, device ID, compute engine type, effective/actual op counts, memory bytes across hierarchy levels, measured duration<br>Outputs: compute/memory ceilings, arithmetic intensity, MFU, BWU, and bound classification | Modeling math is generic; device SKUs, valid engine sets, and hardware peaks live exclusively in `targets/<name>/hardware/` |
+| **`tl-harness profile`** | Offline parsing & bounded attribution of large raw profiler artifacts | Inputs: target backend, raw profiler directory/file from benchmark capture, view selector (e.g., overview, stage breakdown, cross-core balance, stall attribution, source-line mapping), pagination limits<br>Outputs: bounded, paginated structured bottleneck summary JSON | Core defines only the pagination and summary contract; all vendor trace formats, hardware counters, and parsers live inside `targets/<name>/` |
+| **`tl-harness kb`** | Knowledge search, retrieval, and post-run distillation | Inputs: target backend, query / card ID / distilled entry, optional backend selector, result limit<br>Outputs: ranked summaries, full card contents, or write receipt | Decoupled from storage and retrieval engines via `KnowledgeBackend` (Section 4.3) |
+
+> **Scope Boundary**: Offline analysis and knowledge tools in this repository remain **CLI and Python-library first**; this repository does not host a local offline replay-sandbox MCP server. Standalone offline benchmark repositories that require read-only sandbox wrapping can wrap the same underlying core functions directly.
+
+### 4.3 Pluggable Knowledge Base Module (`tilelang_harness.kb`)
+
+As kernel engineering matures across accelerator generations and compiler releases, micro-architecture insights, compiler quirks, falsified traps, and tuning cases grow into a **very large knowledge base**. Simple repository-local Markdown scanning cannot sustain high recall or ranking precision at that scale, while a lightweight zero-dependency harness should never embed a heavy vector database or RAG stack.
+
+TileLang Harness therefore decouples the **invocation protocol** from the **storage and retrieval engine**, giving users full ownership of their knowledge stack via a minimal three-method `KnowledgeBackend` protocol:
+- `search(query, target, limit)`: Retrieve ranked summaries matching target architecture and bottleneck symptoms;
+- `read(card_id, target)`: Read the full content of a specific knowledge entry;
+- `distill(entry, target)`: Persist or propose a verified pattern or falsified anti-pattern into the active backend.
+
+Users switch seamlessly among three modes via CLI flag or environment variable:
+1. **`local` (zero-config default)**: Zero-dependency Markdown scanner over shared `knowledge/`, active backend `targets/<name>/knowledge/`, and optional external directories, writing distilled drafts safely to `.tilelang-harness/<project>/kb-distilled/<scope>/`;
+2. **Custom Plugin (RAG / Vector DB / Enterprise Wiki)**: Connects any user-built RAG retrieval and ingestion pipeline via module factory path or Python entry point, transparently to upper-tier agents;
+3. **`none` (clean pass-through disable)**: Disables the built-in KB cleanly when the agent host already connects to an external RAG or Wiki MCP server, avoiding duplicate tools and context clutter.
+
+### 4.4 Unified Isolated Runtime Root (`.tilelang-harness/`)
+
+All runtime state, frozen checkpoints, experiment logs, and local distilled drafts live under a single gitignored `.tilelang-harness/` directory at the repository root, eliminating write collisions across concurrent operators and parallel agents:
 
 ```text
 .tilelang-harness/
-└── <project>/                        # Defaults to `_adhoc`
-    ├── runs/<run-id>/history.jsonl   # Append-only Layer 0 invocation log
-    ├── kb-distilled/<scope>/         # Distilled local Markdown cards
-    └── ...                           # Optional Layer 2 autopilot state
+└── <project>/                        # Isolated per operator/task (defaults to `_adhoc`)
+    ├── spec.json                     # Stage 1: task contract & real-network buffer init rules
+    ├── baseline.json                 # Stage 2: exam file digests & measured reference baseline
+    ├── best.json                     # Auto-maintained pointer to best comparable candidate
+    ├── runs/
+    │   └── <run-id>/                 # Dedicated per concurrent agent/session, zero collisions
+    │       ├── history.jsonl         # Append-only structured evaluation & CLI ledger
+    │       └── profile/              # On-demand raw hardware profiler captures
+    ├── kb-distilled/<scope>/         # Local-mode distilled pattern & anti-pattern drafts
+    └── (present only when Autopilot Mode is enabled)
+        ├── project.json              # Project ownership, lifecycle, and registered repo
+        ├── search/tree.json          # Search tree, explicit dependency queue & budget ledger
+        └── worktrees/                # Isolated git worktrees for concurrent sub-tasks
 ```
-
-Every completed Layer 0 invocation (including failures) appends one UTF-8 JSON Line unless disabled:
-
-```json
-{"schema":"tilelang-harness/history@1","timestamp":"2026-01-01T00:00:00Z","arguments":{"target":"cpu"},"response":{"operation":"kb","target":"cpu","ok":true,"result":{"backend":"local","paths":[],"items":[],"content":null},"error":null}}
-```
-
-Required fields: `schema`, UTC RFC 3339 `timestamp`, canonical `arguments` (MCP `snake_case` names, excluding history path), and the exact `response` envelope. Prior lines are never rewritten, and write failures surface directly to the caller. Layer 2 retains `--legacy` read-only compatibility for pre-existing legacy workspace layouts without affecting Layer 0.
 
 ---
 
-## 7. Design Guardrails
+## 5. Hardware Abstraction Layer & Hardware Backends
 
-- **Stdlib-only Layer 0**: Zero third-party dependencies in `python/tilelang_harness/`; vendor SDKs stay strictly inside `targets/<name>/` behind lazy imports.
-- **No abstraction bloat**: Avoid unnecessary exception hierarchies, abstract factory towers, global caches, or speculative state machines.
-- **Honest hardware support**: Keep unverified targets (`cuda`, `rocm`) as `placeholder` slots until real hardware-verified adapters, peak tables, and conformance tests are contributed.
-- **Ultra-thin skills & MCP dispatchers**: Keep skills concise and principle-driven (~30–45 lines); keep MCP wrappers thin over Layer 0 functions.
+### 5.1 Declarative Discovery & Lazy Loading
+
+Each accelerator backend lives in an isolated directory `targets/<slug>/` and registers itself with Harness Core via a declarative manifest `target.json` (schema `tilelang-harness/target@1`) declaring its slug, display name, status (`active` / `placeholder`), adapter entry point, supported capabilities, hardware catalog directory, target knowledge directory, and optional target skills directory.
+
+- **Zero Code Execution During Discovery**: Listing or inspecting available backends reads `target.json` manifests only and never imports backend Python modules;
+- **Role-Scoped Lazy Loading**: Backend adapters load only when explicitly selected for an `active` backend, and every vendor SDK import is strictly deferred inside device runtime primitives;
+- **Honest Placeholders**: Selecting a `placeholder` backend fails early with an actionable message pointing to the onboarding guide—never silently falling back or fabricating metrics.
+
+### 5.2 Three Orthogonal Hardware Abstraction Interfaces
+
+To ensure pure-CPU offline tools never trigger device SDK dependencies, the Hardware Abstraction Layer cleanly partitions hardware behavior into three single-responsibility interfaces:
+
+1. **Device Runtime Hooks (`DeviceRuntimeHooks`, in-process, called by `tilelang_harness.bench`)**
+   - Environment probe (device/driver/toolchain readiness), device synchronization, cache flush, clock sampling, high-precision timing, raw profiler capture, and target-specific forbidden-fallback checks.
+2. **Offline Profile Parser (`ProfileParser`, pure-CPU offline, called by `tl-harness profile`)**
+   - Lists supported analysis views for a captured artifact directory and returns bounded, paginated overview, stage breakdown, load balance, and source-line attribution summaries.
+3. **Hardware Catalog (`HardwareCatalog`, pure-CPU offline, called by `tl-harness roofline`)**
+   - Provides device SKU enumeration, device peak specifications (compute engines, on-chip/off-chip memory hierarchy bandwidths and peak throughput), and conditional roofline evaluation.
+
+### 5.3 Hardware Backend Support Matrix
+
+Because TileLang compiles for heterogeneous accelerators, this repository includes only real accelerator backend slots (core and abstraction conformance unit tests run on CPU-only CI using internal in-memory test fixtures under `tests/`, without shipping a synthetic CPU target):
+
+| Backend Directory | Status | Role & Scope |
+| --- | --- | --- |
+| `targets/ascend` | **Active** | Fully integrated reference hardware pack encapsulating device runtime hooks, hardware peak catalog, offline profile parser, micro-architecture knowledge cards, target skills, and kernel examples |
+| `targets/cuda` | **Placeholder** | Open community slot ready for hardware-verified contribution against the Hardware Abstraction Layer |
+| `targets/rocm` | **Placeholder** | Open community slot ready for hardware-verified contribution against the Hardware Abstraction Layer |
+| `targets/_template` | **Scaffold** | Standard new-backend scaffold and interface contract template (excluded from runtime discovery) |
+
+---
+
+## 6. Planned Evolution: Remote Multi-Environment Execution Transport (Optional MCP Boundary)
+
+> **Status**: Confirmed architectural direction reserved as a **post-v1 extension**; defined here to lock boundaries cleanly without coupling the initial local workflow.
+
+### 6.1 Topology Pain Points
+
+Many kernel teams operate in a **"local Coding Agent + multiple remote accelerator hosts/containers"** topology. Driving remote builds and benchmarks via ad-hoc SSH shell strings leads to missed environment activation, multi-job device contention, orphaned processes on network drops, massive build/profiler logs overflowing context windows, and inconsistent source sync.
+
+### 6.2 Bounded Transport Interface & Two Deployment Modes
+
+The Remote-Environment MCP is strictly scoped as a **stateless, non-decision-making execution transport boundary** (it never takes over workflow planning and never replaces the native `bench` script running on the remote host), exposing four bounded primitives to a local agent:
+- **Environment Discovery & Probe**: List registered remote environments and available device slots, activate the target toolchain, and verify runtime health;
+- **Isolated Sync**: Incrementally synchronize controlled local files into a remote `<project>/<run-id>` working directory with digest verification;
+- **Controlled Execution & Lifecycle**: Submit jobs (e.g., benchmark or profiler capture) under activated environments and device locks, with async status polling and clean process-tree teardown that releases locks;
+- **Compact Result Fetch**: Return only structured evaluation summaries or remotely parsed paginated profile JSON back to the local agent while leaving multi-hundred-MB raw dumps on the remote host.
+
+The same protocol supports two practical deployment topologies:
+- **Mode A (Lightweight Local SSH Wrapper)**: A lightweight local MCP process wrapping existing SSH channels and remote directory locks, requiring **zero persistent daemons on remote hosts**—ideal for individuals and agile teams;
+- **Mode B (Shared Cluster Persistent HTTP Service)**: A persistent Streamable HTTP MCP server on a cluster management node providing centralized multi-user environment registries, cross-job device queuing, and auditing for shared lab clusters.

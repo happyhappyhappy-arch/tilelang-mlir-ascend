@@ -2,11 +2,11 @@
 
 # TileLang Harness
 
-**Lightweight, multi-backend kernel optimization toolkit and agent harness for [TileLang](https://github.com/tile-ai/tilelang).**
+**A lightweight, multi-backend engineering harness for developing and optimizing frontier [TileLang](https://github.com/tile-ai/tilelang) kernels.**
 
-Five deterministic measurement primitives · Ultra-thin principle-driven agent skills · Pluggable hardware targets & KB · Optional autopilot.
+Drift-proof benchmarking & accuracy gates · Offline roofline & profiler attribution · Pluggable hardware targets & KB · Optional remote-environment MCP & autopilot.
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Targets](#hardware-targets) · [Architecture](docs/architecture.md) · [Adding a Target](docs/adding-a-target.md) · [Custom KB](docs/custom-kb.md) · [Roadmap](docs/ROADMAP.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Why](#why-tilelang-harness) · [Architecture](#architecture-at-a-glance) · [Tools](#whats-included) · [Backends](#hardware-backends) · [Quick Start](#quick-start) · [Architecture Spec](docs/architecture.md)
 
 </div>
 
@@ -14,38 +14,84 @@ Five deterministic measurement primitives · Ultra-thin principle-driven agent s
 
 ## Why TileLang Harness?
 
-Strong coding agents do not need heavy state machines or bureaucratic checklists to optimize GPU/NPU kernels—they need **fast, honest hardware feedback** and **reusable micro-architecture knowledge**.
+Iterating on a real GPU/NPU kernel across dozens of optimization rounds—with dynamic shapes, unaligned tails, multi-stage fusion, and tight hardware rooflines—commonly breaks down in two ways:
 
-TileLang Harness separates kernel optimization into three cleanly layered pieces with strict one-way dependencies:
+1. **Baseline & Truth Drift**: Unclear functional/shape contracts at the start, subtly loosened tolerances mid-tuning, mismatched output-buffer initialization, missing cache flushes or unstable clocks, or silent edits to the benchmark harness that produce illusory speedups.
+2. **Direction & Search Drift**: Guessing tile sizes without roofline grounding, struggling to extract source-line bottlenecks from multi-hundred-MB hardware profiler dumps, or repeating already-falsified micro-architecture directions across sessions and parallel agents.
 
-```text
-Layer 2 · Optional Autopilot   python/tilelang_harness/autopilot/ + tilelang-autopilot skill (--with-autopilot)
-          └─ Opt-in workflow orchestration for high-volume multi-operator pipelines.
-Layer 1 · Ultra-Thin Skills    assets/skills/{tilelang-optimize,tilelang-distill} (installed via npx)
-          └─ ~40-line principle-driven skills for Codex, Claude Code, Antigravity, and .agent.
-Layer 0 · Core Toolkit         tl-harness CLI + Thin MCP (eval, profile, roofline, verify, kb)
-          └─ Pure Python >= 3.10 stdlib, zero upfront project.json ceremony, isolated .tilelang-harness/<project>/runs/<run-id>/history.jsonl.
-          └─ Pluggable Target SPI (targets/<name>/target.json) + Pluggable KB (tilelang_harness.kb)
-```
+**TileLang Harness** solves both problems without burying developers or coding agents under heavy workflow bureaucracy or forcing live device tensors through artificial serialization layers:
 
-- **Zero ceremony by default**: Run `tl-harness` in any repository with no upfront `project.json` or mandatory Markdown forms. Every invocation emits one canonical JSON envelope and lazily logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` so multiple operators and parallel agents never collide.
-- **Hard physical invariants enforced by tools**: Correctness before timing, `NaN`-prefilled output checks, paired AB/BA benchmarking, roofline MFU/BWU grounding, and isolated target adapters.
-- **Zero vendor leakage in Core**: Layer 0 (`python/tilelang_harness/`) contains zero vendor SDK imports or hardware assumptions. All device-specific adapters, peak catalogs, profilers, target skills (`targets/<name>/skills/`), examples (`targets/<name>/examples/`), and micro-architecture cards live strictly inside `targets/<name>/`.
+- **Natural workflow, zero approval bureaucracy**: Follows the four stages kernel engineers naturally use—**Define → Freeze Baseline → Iterate → Deliver**—with lightweight JSON checkpoints instead of mandatory multi-form handoffs.
+- **Native Python evaluation, not synthetic tensor CLIs**: Correctness verification, paired timing, and on-demand profiling stay together inside a standard Python `bench_<op>.py` script operating directly on live PyTorch / accelerator tensors, backed by a thin evaluation helper (`tilelang_harness.bench`) and template (`bench_template.py`) that enforce frozen-exam checks and accuracy-before-timing gates in code.
+- **Three focused offline CLI tools**: Only tasks that are genuinely device-independent and error-prone for models—**roofline arithmetic**, **offline profiler/trace parsing**, and **pluggable knowledge retrieval & distillation**—live in stateless CLI commands (`tl-harness`).
+- **Clean multi-backend isolation**: Core packages contain zero vendor SDK imports or hardware assumptions. Every backend adapter, hardware catalog, parser, skill pack, and example lives cleanly inside `targets/<name>/`.
+- **Built for real multi-operator & remote-hardware workflows**: Isolates logs and artifacts under `.tilelang-harness/<project>/runs/<run-id>/` so parallel agents working on multiple operators in one repo never collide, and defines an optional Remote-Environment MCP boundary for local agents targeting remote accelerator hosts.
 
 ---
 
-## Hardware Targets
+## Architecture at a Glance
 
-We keep the target matrix strictly honest—no speculative parsers or hallucinated peak tables:
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Workflow & Guidance (installed via `npx`)                                 │
+│  • Standard Mode: 4-stage workflow (Define → Freeze → Iterate → Deliver)   │
+│  • Optional distillation · Optional Autopilot Mode (--with-autopilot)      │
+└──────────────────────────────┬────────────────────────────────┬────────────┘
+                               │                                │
+         [In-process on live device tensors]      [Pure-CPU offline CLI]
+                               ▼                                ▼
+┌─────────────────────────────────────────┐  ┌───────────────────────────────┐
+│  Native Python Bench Template & Helper  │  │  3 Offline CLI Tools          │
+│  `bench_template.py` + `tilelang_harness│  │  `tl-harness <verb>`          │
+│  .bench`                                │  │  • `roofline`: MFU/BWU/ceiling│
+│  • Frozen exam SHA-256 verification     │  │  • `profile`: parse raw dumps │
+│  • Full-case accuracy gate before timing│  │    to bottleneck & source line│
+│  • Paired AB/BA timing + flush + clocks │  │  • `kb`: pluggable search,    │
+│  • `--profile` capture + auto ledger    │  │    read & distill (RAG/local) │
+└───────────────────┬─────────────────────┘  └──────────────┬────────────────┘
+                    └──────────────────┬────────────────────┘
+                                       ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Hardware Abstraction Layer → Pluggable Hardware Backends (`targets/`)     │
+│  `ascend` (active) · `cuda` (placeholder) · `rocm` (placeholder) · `_template` │
+└────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Optional Extensions (strictly opt-in, never required for local workflows) │
+│  • Remote-Environment MCP (planned): structured remote env execution       │
+│  • Autopilot Mode: strong-constraint multi-operator queues & worktrees     │
+└────────────────────────────────────────────────────────────────────────────┘
+```
 
-| Target | Status | Capabilities | Notes |
+For full architecture specifications, hardware abstraction interfaces, `bench` library design, and optional extensions, see **[docs/architecture.md](docs/architecture.md)**.
+
+---
+
+## What's Included
+
+| Component | Form | Role |
+| --- | --- | --- |
+| **`npx tilelang-harness`** | Cross-platform Node.js CLI | Multi-host installer (`init`, `targets`, `doctor`, `upgrade`, `rollback`, `uninstall`) for Codex, Claude Code, Antigravity, and `.agent`. |
+| **`bench_template.py` + `tilelang_harness.bench`** | Python template & thin in-process helper | Keeps accuracy, paired AB/BA timing, cache flush, clock checks, and `--profile` capture inside native `bench_<op>.py` (and reusable in `pytest`) on real tensors; auto-logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`. |
+| **`tl-harness roofline`** | Offline Python CLI | Deterministic multi-engine roofline, MFU, BWU, and bottleneck classification from `targets/<name>/hardware/`. |
+| **`tl-harness profile`** | Offline Python CLI | Parses raw profiler/trace directories produced during benchmark runs into compact per-stage, per-core, and source-line summaries. |
+| **`tl-harness kb`** | Pluggable Python module & CLI | Knowledge retrieval & distillation behind `KnowledgeBackend` (`local` Markdown, custom RAG/vector DB plugin, or `none` for external MCP). See [docs/custom-kb.md](docs/custom-kb.md). |
+| **Remote-Environment MCP** *(planned)* | Optional MCP transport boundary | Bridges a local coding agent to multiple remote accelerator hosts/containers (probe, sync, job execution with device locks, compact result fetch) instead of ad-hoc SSH. |
+| **Autopilot Mode** *(optional)* | `--with-autopilot` / `tilelang_harness.autopilot` | Strong-constraint full-node orchestration with search-tree queues and worktrees for automated multi-operator batch pipelines. |
+
+---
+
+## Hardware Backends
+
+We keep the backend matrix strictly honest—no speculative parsers, no unverified peak tables, and no synthetic CPU accelerator target (core unit tests use internal test fixtures):
+
+| Backend | Status | Capabilities | Notes |
 | --- | --- | --- | --- |
-| `cpu` | **Active** | `measure`, `profile`, `roofline`, `verify` | Zero-dependency reference & CI target (`targets/cpu/`) |
-| `ascend` | **Active** | `measure`, `profile`, `roofline`, `verify`, `knowledge` | Huawei Ascend NPU target pack (`targets/ascend/`: adapter, hardware, knowledge, skills, examples) |
+| `ascend` | **Active** | Runtime hooks, offline profile parser, roofline, knowledge | Huawei Ascend NPU reference pack (`targets/ascend/`: adapter, hardware, baselines, knowledge, skills, examples) |
 | `cuda` | **Placeholder** | — | Open community slot (`targets/cuda/`) — [contribute in 1 PR](docs/adding-a-target.md) |
 | `rocm` | **Placeholder** | — | Open community slot (`targets/rocm/`) — [contribute in 1 PR](docs/adding-a-target.md) |
+| `_template` | **Scaffold** | — | Starter backend template (`targets/_template/`) |
 
-Run `npx github:tile-ai/tilelang-harness targets` to inspect discovered targets at any time. Selecting a placeholder target fails early with a clear message instead of silently returning fake numbers.
+Run `npx github:tile-ai/tilelang-harness targets` to inspect discovered targets. Selecting a placeholder target fails early with a clear message instead of returning fabricated numbers.
 
 ---
 
@@ -53,22 +99,20 @@ Run `npx github:tile-ai/tilelang-harness targets` to inspect discovered targets 
 
 ### 1. Install Agent Skills (`npx`, Node.js >= 18)
 
-Install the lean Layer 1 skills (`tilelang-optimize` and `tilelang-distill`) globally once—or locally into a single repository:
-
 ```bash
-# Interactive installer (choose Global/Local and agent hosts)
+# Interactive installer (choose Global/Local scope and agent hosts)
 npx github:tile-ai/tilelang-harness
 
-# Lean global install (default --target cpu; zero Ascend files, zero Layer 2 ceremony)
+# Lean global install (backend-agnostic core skills only; zero vendor files, zero Autopilot files)
 npx github:tile-ai/tilelang-harness init --global --host codex,claude-code
 
-# Include Huawei Ascend NPU target skills (loaded from targets/ascend/skills/)
+# Include Huawei Ascend NPU backend skills (loaded from targets/ascend/skills/)
 npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend
 
-# Opt in to Layer 2 Autopilot (adds tilelang-autopilot for bulk pipelines)
+# Opt in to Autopilot Mode for automated multi-operator batch pipelines
 npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend --with-autopilot
 
-# Verify installation and local Node / Python runtime
+# Verify installation and local runtime
 npx github:tile-ai/tilelang-harness doctor
 ```
 
@@ -81,9 +125,9 @@ Supported coding agent hosts:
 | `claude-code` | `claude` | `~/.claude/skills/` + `~/.claude/CLAUDE.md` | `.claude/skills/` + `CLAUDE.md` |
 | `agent` | `.agent`, `generic` | `~/.agent/skills/` + `~/.agent/AGENTS.md` | `.agent/skills/` + `AGENTS.md` |
 
-The installer tracks every managed file in `manifest.json`, supports transactional `upgrade` / `resume` / `rollback` / `uninstall`, and never mutates `.gitignore` or user-owned files.
+The installer tracks managed files in `manifest.json`, supports transactional `upgrade` / `resume` / `rollback` / `uninstall`, and never mutates `.gitignore` or user files.
 
-### 2. Use the Layer 0 Core Toolkit (`tl-harness` CLI & Thin MCP)
+### 2. Install & Use the Python Package (`tl-harness`)
 
 Requires Python >= 3.10 (zero third-party core dependencies):
 
@@ -91,75 +135,45 @@ Requires Python >= 3.10 (zero third-party core dependencies):
 pip install -e .
 ```
 
-All five primitives share one canonical JSON envelope `{"operation","target","ok","result","error"}` and log automatically to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (`--project` / `TILELANG_HARNESS_PROJECT` defaults to `_adhoc`; `--run` / `TILELANG_HARNESS_RUN` defaults to a per-process ID; override with `--history PATH` or disable with `--no-history`):
+All offline CLI commands emit one canonical JSON envelope `{"operation","target","ok","result","error"}` and isolate runtime logs under `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (`--project` defaults to `_adhoc`; `--run` defaults to a per-process ID; disable with `--no-history`):
 
 ```bash
-# 1. Check environment or verify kernel output against an independent reference
-tl-harness verify --target cpu --env-only
-tl-harness verify --target cpu --actual out.json --expected ref.json --rtol 1e-3 --atol 1e-3
+# 1. Compute roofline MFU / BWU and bottleneck classification for a target backend
+tl-harness roofline --target ascend --device <device-id> \
+  --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
 
-# 2. Query, read, or distill via the pluggable knowledge backend (default: local)
-tl-harness kb --target cpu --query "roofline" --limit 10
-tl-harness kb --target cpu --read "core/foundations/eval-invariants.md"
-tl-harness kb --target cpu --distill '{"title":"Align tile to cache line","kind":"pattern","summary":"Avoid split loads on tail tiles"}'
-# Swap in your own RAG/vector DB or disable built-in KB when using an external MCP:
-# TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tl-harness kb --target cpu --query "tiling"
-# TILELANG_HARNESS_KB_BACKEND=none tl-harness kb --target cpu --query "tiling"
+# 2. Query, read, or distill via the pluggable knowledge backend (local / custom RAG / none)
+tl-harness kb --query "roofline" --limit 10
+tl-harness kb --read "core/foundations/eval-invariants.md"
+tl-harness kb --target ascend --distill '{"title":"Align tile to cache line","kind":"pattern","summary":"Avoid split loads on tail tiles"}'
 
-# 3. Benchmark a zero-arg callable (module:callable)
-tl-harness eval --target cpu --fn my_kernel:run --warmup 3 --repeats 10
-
-# 4. Profile hot spots / trace
-tl-harness profile --target cpu --fn my_kernel:run
-
-# 5. Compute roofline MFU / BWU and bottleneck classification
-tl-harness roofline --target cpu --device generic-cpu --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
-```
-
-**Thin MCP Server**: Start the stdio JSON-RPC 2.0 MCP server to expose the exact same five tools (`tilelang_harness_eval`, `tilelang_harness_profile`, `tilelang_harness_roofline`, `tilelang_harness_verify`, `tilelang_harness_kb`) directly to your agent:
-
-```bash
-tl-harness mcp
-# or: python3 -m tilelang_harness mcp
+# Swap in your own RAG/vector KB or disable built-in KB when using an external MCP:
+TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tl-harness kb --query "tiling"
+TILELANG_HARNESS_KB_BACKEND=none tl-harness kb --query "tiling"
 ```
 
 ---
 
 ## Pluggable Knowledge Base (`tilelang_harness.kb`)
 
-Knowledge retrieval and distillation are **swappable behind a minimal `KnowledgeBackend` protocol** (`python/tilelang_harness/kb/protocol.py`)—never a rigid Markdown lock-in. Select a backend via `--kb-backend`, MCP `kb_backend`, or `TILELANG_HARNESS_KB_BACKEND`:
+Large engineering teams often maintain RAG or vector-indexed knowledge bases that do not belong inside a lightweight repository. TileLang Harness decouples retrieval and distillation behind a three-method `KnowledgeBackend` protocol (`search`, `read`, `distill`):
 
-- **`local` (default)**: Zero-dependency Markdown scanner over `knowledge/` (`core/...`), active target `targets/<target>/knowledge/` (`<target>/...`), and optional `TILELANG_HARNESS_KB_DIRS`. `kb --distill` writes frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `.tilelang-harness/<project>/kb-distilled/<target or core>/` without mutating repo-tracked files.
-- **Custom RAG / vector DB / wiki**: Point to `pkg.mod:factory`, `path/to/plugin.py:factory`, or a `tilelang_harness.kb_backends` entry point implementing `search`, `read`, and `distill`.
-- **`none`**: Cleanly disables the built-in KB when your agent already uses an external RAG or Wiki MCP server.
+- **`local` (default)**: Zero-dependency Markdown scanner over shared `knowledge/` (`core/...`), active target `targets/<target>/knowledge/` (`<target>/...`), and optional `TILELANG_HARNESS_KB_DIRS`. Distilled cards write lazily to `.tilelang-harness/<project>/kb-distilled/<target or core>/`.
+- **Custom RAG / vector DB / wiki**: Point `--kb-backend` or `TILELANG_HARNESS_KB_BACKEND` to `pkg.mod:factory`, `path/to/plugin.py:factory`, or a `tilelang_harness.kb_backends` entry point.
+- **`none`**: Cleanly disables the built-in KB when your agent already connects to an external RAG or Wiki MCP server.
 
-```text
-knowledge/                       # Default local core KB (target-agnostic)
-├── INDEX.md                     # Single entry routing table
-├── foundations/                 # Eval invariants, roofline workflow, tiling & memory budgeting
-├── families/                    # Algorithmic playbooks: attention, gemm, conv, reduction-norm
-└── templates/                   # Templates for tilelang-distill (pattern, falsified, playbook)
-
-targets/<target>/knowledge/      # Hardware-specific patterns & falsified anti-patterns
-```
-
-After a verified optimization session, invoke `$tilelang-distill` (or `tl-harness kb --distill`) to capture verified patterns or falsified dead ends into your active backend. See **[docs/custom-kb.md](docs/custom-kb.md)** for the 20-line custom RAG plugin guide and MCP configuration.
+See **[docs/custom-kb.md](docs/custom-kb.md)** for a complete plugin walkthrough.
 
 ---
 
-## Optional Layer 2 Autopilot
+## Contributing & Documentation
 
-For large-scale, unattended multi-operator generation pipelines (e.g., coordinating many smaller models across structured projects, search trees, and budget controls), install the `tilelang-autopilot` skill with `--with-autopilot` or run `python -m tilelang_harness.autopilot`. Layer 2 shares the same `.tilelang-harness/<project>/` runtime root (retaining `--legacy` read support for older workspace layouts), while Layer 0 never imports Layer 2 and requires no upfront `project.json`.
+- **[Architecture Specification](docs/architecture.md)** — Full design of the four-stage workflow, `tilelang_harness.bench`, offline CLIs, Hardware Abstraction Layer, pluggable KB, Remote-Environment MCP, and unified `.tilelang-harness/` layout.
+- **[Adding a Target](docs/adding-a-target.md)** — How to add CUDA, ROCm, or another accelerator pack in a single PR using `targets/_template/` and conformance tests.
+- **[Custom KB Guide](docs/custom-kb.md)** — Connecting a custom RAG / vector DB / external MCP knowledge base.
+- **[Roadmap](docs/ROADMAP.md)** — Planned milestones and open community items.
 
----
-
-## Contributing & Development
-
-- **Architecture specification**: See [docs/architecture.md](docs/architecture.md) for the three-layer architecture, target SPI, CLI/MCP envelopes, and unified runtime layout.
-- **Adding CUDA, ROCm, or another accelerator**: See [docs/adding-a-target.md](docs/adding-a-target.md) for the 1-PR target pack guide using `targets/_template/` and `tests/targets/test_target_conformance.py`.
-- **Connecting your own RAG / vector DB / external MCP KB**: See [docs/custom-kb.md](docs/custom-kb.md).
-- **Roadmap**: See [docs/ROADMAP.md](docs/ROADMAP.md) for upcoming targets, CAKE pre-compile verifiers, `TileSight` cost model integration, and standalone packaging plans.
-- **Running tests**:
+Run the full verification suite:
 
 ```bash
 npm test && python3 -m pytest -q
