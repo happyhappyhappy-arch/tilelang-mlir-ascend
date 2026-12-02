@@ -23,7 +23,7 @@
 
 - **自然四阶段主线，零审批官僚**：保留算子研发最自然的四个阶段——**明确任务（Define）→ 冻结标杆（Freeze Baseline）→ 迭代优化（Iterate）→ 完整验收（Deliver）**，用轻量 JSON 检查点取代厚重的手填 Markdown 审批流。
 - **原生 Python 评测，贴合真实算子脚本**：精度验证、同批 AB/BA 计时与按需 `--profile` 采集留在开发者熟悉的 `bench_<op>.py` 脚本中，直接操作原生 PyTorch / 加速器 Tensor；底层通过极薄评测库（`tilelang_harness.bench`）与标准模板（`bench_template.py`）用代码强执行考卷防篡改校验与“精度全过才计时”门禁。
-- **三个聚焦的纯离线 CLI 工具**：仅将脱离设备进程、且模型容易出错的三类能力做成无状态 CLI（`tl-harness`）——**Roofline 算术**、**大 Trace 离线解析**、**可插拔知识检索与沉淀**。
+- **三个聚焦的纯离线 CLI 工具**：仅将脱离设备进程、且模型容易出错的三类能力做成无状态 CLI（`tilelang-harness`）——**Roofline 算术**、**大 Trace 离线解析**、**可插拔知识检索与沉淀**。
 - **核心零厂商泄漏**：核心 Python 包不含任何厂商 SDK 导入或硬件假设；所有后端适配、硬件参数表、解析器、专项技能与示例均隔离在 `targets/<name>/`。
 - **面向多算子并行与“本地 Agent + 远程多环境”真实研发场景**：所有运行日志与产物统一收口于 `.tilelang-harness/<project>/runs/<run-id>/`，彻底避免同仓多算子 × 多 Agent 写冲突；并提供可选的远程环境 MCP 架构规范，让本地 Agent 有序调用多台远程算力环境，告别野蛮的裸 SSH 拼接。
 
@@ -42,7 +42,7 @@
                                ▼                                ▼
 ┌─────────────────────────────────────────┐  ┌───────────────────────────────┐
 │  标准评测模板 + 极薄 Python 评测库       │  │  三个离线确定性 CLI 工具       │
-│  `bench_template.py` + `tilelang_harness│  │  `tl-harness <verb>`          │
+│  `bench_template.py` + `tilelang_harness│  │  `tilelang-harness <verb>`     │
 │  .bench`                                │  │  • `roofline`: 算 MFU/BWU/上限│
 │  • 考卷 SHA-256 防篡改校验               │  │  • `profile`: 离线解析大 dump │
 │  • 精度全过前置门禁 + 整网一致 buffer    │  │    定位瓶颈阶段与源码行号      │
@@ -72,9 +72,9 @@
 | --- | --- | --- |
 | **`npx tilelang-harness`** | 跨平台 Node.js CLI | 面向 Codex / Claude Code / Antigravity / `.agent` 的安装与生命周期管理（`init`、`targets`、`doctor`、`upgrade`、`rollback`、`uninstall`）。 |
 | **`bench_template.py` + `tilelang_harness.bench`** | Python 模板 + 极薄进程内评测库 | 在真实 `bench_<op>.py`（并支持 `pytest` 复用）中一体化完成考卷哈希校验、全量精度门禁、清 Cache/稳频/AB-BA 计时与 `--profile` 采集，并自动记录至 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`。 |
-| **`tl-harness roofline`** | 离线 Python CLI | 基于 `targets/<name>/hardware/` 确定性计算多引擎 Roofline、MFU、BWU 与受限资源，消除模型心算偏差。 |
-| **`tl-harness profile`** | 离线 Python CLI | 离线解析落盘的原始 profiler/trace 目录，输出紧凑的阶段耗时、核间长尾与源码行号归因。 |
-| **`tl-harness kb`** | 可插拔 Python 模块与 CLI | 统一 `KnowledgeBackend` 检索与沉淀接口，支持内置 `local`、用户自定义 RAG/向量库插件，或 `none`（外部 MCP）。详见 [docs/custom-kb.md](docs/custom-kb.md)。 |
+| **`tilelang-harness roofline`** | 离线 Python CLI | 基于 `targets/<name>/hardware/` 确定性计算多引擎 Roofline、MFU、BWU 与受限资源，消除模型心算偏差。 |
+| **`tilelang-harness profile`** | 离线 Python CLI | 离线解析落盘的原始 profiler/trace 目录，输出紧凑的阶段耗时、核间长尾与源码行号归因。 |
+| **`tilelang-harness kb`** | 可插拔 Python 模块与 CLI | 统一 `KnowledgeBackend` 检索与沉淀接口，支持内置 `local`、用户自定义 RAG/向量库插件，或 `none`（外部 MCP）。详见 [docs/custom-kb.md](docs/custom-kb.md)。 |
 | **远程环境 MCP** *（远期规划）* | 可选 MCP 传输层边界 | 解决“本地挂 Agent、远程挂多套硬件环境”的规范调用问题（环境探测、增量同步、带设备锁提交、紧凑结果回传），替代野蛮裸 SSH。 |
 | **Autopilot 模式** *（可选）* | `--with-autopilot` / `tilelang_harness.autopilot` | 面向小模型或高吞吐批量算子流水线的强约束全节点编排模式（含项目记录、搜索树队列与 worktree 隔离）。 |
 
@@ -97,51 +97,66 @@
 
 ## 快速上手
 
-### 1. 安装 Agent 技能（`npx`，要求 Node.js >= 18）
+### 1. 一步安装 CLI 和 Agent 技能（Node.js 18+）
+
+在交互式终端运行一次：
 
 ```bash
-# 启动交互式安装向导（选择 Global / Local 与宿主）
 npx github:tile-ai/tilelang-harness
-
-# 极简全局安装（仅安装硬件无关的核心四阶段技能，零厂商文件、零 Autopilot 重文件）
-npx github:tile-ai/tilelang-harness init --global --host codex,claude-code
-
-# 按需加入昇腾 NPU 专项技能（从 targets/ascend/skills/ 加载）
-npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend
-
-# 按需启用 Autopilot 模式（面向自动化批量流水线）
-npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend --with-autopilot
-
-# 体检安装状态与本机运行时
-npx github:tile-ai/tilelang-harness doctor
 ```
 
-### 2. 安装并使用 Python 离线工具包（`tl-harness`）
+向导先让你选择**技能**的安装范围（Global 或 Local）和宿主。确认后，它将本次运行的同一版本 CLI 安装到 npm 的全局目录，再写入所选技能。之后可以直接运行 `tilelang-harness`。首次安装就需要 Ascend 技能时，使用 `npx github:tile-ai/tilelang-harness setup --target ascend`，仍会进入向导。
 
-要求 Python >= 3.10（核心包零第三方依赖）：
+无人值守安装可以直接指定技能范围和宿主：
 
 ```bash
-pip install -e .
+npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --host codex --target ascend
+```
+
+批量工作流可追加 `--with-autopilot`。CLI 已装好后，可用 `tilelang-harness init` 给其他项目配置技能。
+
+### 2. 运行离线分析（`tilelang-harness`）
+
+npm 命令使用当前环境的 Python 3.10+ 执行包内模块。
+
+纯 Python 容器中可复制已安装的 optimize 技能的完整 `runtime/` 目录，把其中的 `python/` 加入 `PYTHONPATH`，再运行 `python -m tilelang_harness kb --query roofline`。同一入口也支持 `profile` 和 `roofline`。
+
+```bash
+tilelang-harness kb --query roofline
+tilelang-harness profile --target ascend --path ./profile --list-views
 ```
 
 所有离线 CLI 输出统一 JSON 信封 `{"operation","target","ok","result","error"}`，并自动按项目与运行实例隔离落盘至 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`（`--project` 默认 `_adhoc`；`--run` 默认进程唯一 ID；可用 `--no-history` 关闭）：
 
 ```bash
 # 1. 计算目标后端的 Roofline MFU / BWU 与受限类型
-tl-harness roofline --target ascend --device <device-id> \
+tilelang-harness roofline --target ascend --device <device-id> \
   --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
 
 # 2. 通过可插拔知识库检索、阅读与沉淀（默认 local）
-tl-harness kb --query "roofline" --limit 10
-tl-harness kb --read "core/foundations/eval-invariants.md"
-tl-harness kb --target ascend --distill '{"title":"对齐 Cache Line","kind":"pattern","summary":"避免尾块跨行访存"}'
+tilelang-harness kb --query "roofline" --limit 10
+tilelang-harness kb --read "core/foundations/eval-invariants.md"
+tilelang-harness kb --target ascend --distill '{"title":"对齐 Cache Line","kind":"pattern","summary":"避免尾块跨行访存"}'
 
 # 接入自有 RAG / 向量库，或在使用外部知识 MCP 时关闭内置 KB：
-TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tl-harness kb --query "tiling"
-TILELANG_HARNESS_KB_BACKEND=none tl-harness kb --query "tiling"
+TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tilelang-harness kb --query "tiling"
+TILELANG_HARNESS_KB_BACKEND=none tilelang-harness kb --query "tiling"
 ```
 
 ---
+
+### 运行设备评测
+
+使用 `--target ascend` 安装本地 Codex 技能后，激活算子的 Python 环境，在算子工作目录运行模板。
+
+```sh
+skill="$PWD/.agents/skills/tilelang-optimize"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$skill/runtime/python${PYTHONPATH:+:$PYTHONPATH}"
+cp "$skill/templates/bench_template.py" "$skill/templates/candidate.py" .
+python bench_template.py --target ascend --device npu --freeze
+python bench_template.py --target ascend --device npu --profile
+```
 
 ## 关联文档与测试
 

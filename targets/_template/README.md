@@ -6,15 +6,7 @@ display name in `target.json`. Keep the target a placeholder while building it.
 
 ## Implement the SPI
 
-Use `adapter.py` as the scaffold. The five structural interfaces are defined
-in `python/tilelang_harness/spi/protocols.py`.
-
-1. Implement `MeasurementBackend` to time a callable and synchronize the device.
-2. Implement `ProfileBackend` for trace collection and parsing if supported.
-3. Implement `HardwareCatalog` for device lookup and roofline analysis if supported.
-4. Implement `TargetVerifier` for environment checks and output comparisons.
-5. Assemble the implementations in a `TargetPlugin` carrying its name and manifest.
-   Set optional components to `None` until they work.
+Populate the plugin's `runtime`, `parser` and `hardware` fields with the supported roles. See [the SPI contracts](../../docs/adding-a-target.md). Keep SDK imports inside device methods.
 
 ## Activate and test
 

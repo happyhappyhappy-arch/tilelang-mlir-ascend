@@ -8,21 +8,20 @@ from .manifest import TargetManifest
 
 
 @runtime_checkable
-class MeasurementBackend(Protocol):
-    def measure(
-        self, fn: Callable[[], Any], *, warmup: int = 3, repeats: int = 10, **options: Any
-    ) -> dict[str, Any]: ...
-
+class DeviceRuntimeHooks(Protocol):
+    def check_environment(self) -> dict: ...
     def synchronize(self) -> None: ...
+    def flush_cache(self) -> bool: ...
+    def read_clocks_mhz(self) -> float | None: ...
+    def time_callable(self, fn: Callable) -> float: ...
+    def capture_profile(self, fn: Callable, output_dir: Path) -> Path: ...
+    def check_fallback(self, fn: Callable) -> dict: ...
 
 
 @runtime_checkable
-class ProfileBackend(Protocol):
-    def profile(
-        self, fn: Callable[[], Any], *, output_dir: Path | None = None, **options: Any
-    ) -> dict[str, Any]: ...
-
-    def parse_trace(self, path: Path) -> dict[str, Any]: ...
+class ProfileParser(Protocol):
+    def list_views(self, path: Path) -> list[str]: ...
+    def parse(self, path: Path, *, view="summary", limit=20, offset=0) -> dict: ...
 
 
 @runtime_checkable
@@ -34,15 +33,7 @@ class HardwareCatalog(Protocol):
     def compute_roofline(
         self, *, device: str, ops: int, bytes_moved: int, duration_ms: float,
         dtype: str = "fp32", engine: str = "default",
-    ) -> dict[str, Any]: ...
-
-
-@runtime_checkable
-class TargetVerifier(Protocol):
-    def check_environment(self) -> dict[str, Any]: ...
-
-    def verify_output(
-        self, actual: Any, expected: Any, *, rtol: float = 1e-3, atol: float = 1e-3
+        actual_ops: int | None = None, layer_bytes: dict[str, int] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -50,7 +41,6 @@ class TargetVerifier(Protocol):
 class TargetPlugin(Protocol):
     name: str
     manifest: TargetManifest
-    measurement: MeasurementBackend
-    profiler: ProfileBackend | None
+    runtime: DeviceRuntimeHooks | None
+    parser: ProfileParser | None
     hardware: HardwareCatalog | None
-    verifier: TargetVerifier

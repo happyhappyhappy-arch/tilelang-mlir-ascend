@@ -23,7 +23,7 @@ Iterating on a real GPU/NPU kernel across dozens of optimization rounds—with d
 
 - **Natural workflow, zero approval bureaucracy**: Follows the four stages kernel engineers naturally use—**Define → Freeze Baseline → Iterate → Deliver**—with lightweight JSON checkpoints instead of mandatory multi-form handoffs.
 - **Native Python evaluation, not synthetic tensor CLIs**: Correctness verification, paired timing, and on-demand profiling stay together inside a standard Python `bench_<op>.py` script operating directly on live PyTorch / accelerator tensors, backed by a thin evaluation helper (`tilelang_harness.bench`) and template (`bench_template.py`) that enforce frozen-exam checks and accuracy-before-timing gates in code.
-- **Three focused offline CLI tools**: Only tasks that are genuinely device-independent and error-prone for models—**roofline arithmetic**, **offline profiler/trace parsing**, and **pluggable knowledge retrieval & distillation**—live in stateless CLI commands (`tl-harness`).
+- **Three focused offline CLI tools**: Only tasks that are genuinely device-independent and error-prone for models—**roofline arithmetic**, **offline profiler/trace parsing**, and **pluggable knowledge retrieval & distillation**—live in stateless CLI commands (`tilelang-harness`).
 - **Clean multi-backend isolation**: Core packages contain zero vendor SDK imports or hardware assumptions. Every backend adapter, hardware catalog, parser, skill pack, and example lives cleanly inside `targets/<name>/`.
 - **Built for real multi-operator & remote-hardware workflows**: Isolates logs and artifacts under `.tilelang-harness/<project>/runs/<run-id>/` so parallel agents working on multiple operators in one repo never collide, and defines an optional Remote-Environment MCP boundary for local agents targeting remote accelerator hosts.
 
@@ -42,7 +42,7 @@ Iterating on a real GPU/NPU kernel across dozens of optimization rounds—with d
                                ▼                                ▼
 ┌─────────────────────────────────────────┐  ┌───────────────────────────────┐
 │  Native Python Bench Template & Helper  │  │  3 Offline CLI Tools          │
-│  `bench_template.py` + `tilelang_harness│  │  `tl-harness <verb>`          │
+│  `bench_template.py` + `tilelang_harness│  │  `tilelang-harness <verb>`     │
 │  .bench`                                │  │  • `roofline`: MFU/BWU/ceiling│
 │  • Frozen exam SHA-256 verification     │  │  • `profile`: parse raw dumps │
 │  • Full-case accuracy gate before timing│  │    to bottleneck & source line│
@@ -72,9 +72,9 @@ For full architecture specifications, hardware abstraction interfaces, `bench` l
 | --- | --- | --- |
 | **`npx tilelang-harness`** | Cross-platform Node.js CLI | Multi-host installer (`init`, `targets`, `doctor`, `upgrade`, `rollback`, `uninstall`) for Codex, Claude Code, Antigravity, and `.agent`. |
 | **`bench_template.py` + `tilelang_harness.bench`** | Python template & thin in-process helper | Keeps accuracy, paired AB/BA timing, cache flush, clock checks, and `--profile` capture inside native `bench_<op>.py` (and reusable in `pytest`) on real tensors; auto-logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`. |
-| **`tl-harness roofline`** | Offline Python CLI | Deterministic multi-engine roofline, MFU, BWU, and bottleneck classification from `targets/<name>/hardware/`. |
-| **`tl-harness profile`** | Offline Python CLI | Parses raw profiler/trace directories produced during benchmark runs into compact per-stage, per-core, and source-line summaries. |
-| **`tl-harness kb`** | Pluggable Python module & CLI | Knowledge retrieval & distillation behind `KnowledgeBackend` (`local` Markdown, custom RAG/vector DB plugin, or `none` for external MCP). See [docs/custom-kb.md](docs/custom-kb.md). |
+| **`tilelang-harness roofline`** | Offline Python CLI | Deterministic multi-engine roofline, MFU, BWU, and bottleneck classification from `targets/<name>/hardware/`. |
+| **`tilelang-harness profile`** | Offline Python CLI | Parses raw profiler/trace directories produced during benchmark runs into compact per-stage, per-core, and source-line summaries. |
+| **`tilelang-harness kb`** | Pluggable Python module & CLI | Knowledge retrieval & distillation behind `KnowledgeBackend` (`local` Markdown, custom RAG/vector DB plugin, or `none` for external MCP). See [docs/custom-kb.md](docs/custom-kb.md). |
 | **Remote-Environment MCP** *(planned)* | Optional MCP transport boundary | Bridges a local coding agent to multiple remote accelerator hosts/containers (probe, sync, job execution with device locks, compact result fetch) instead of ad-hoc SSH. |
 | **Autopilot Mode** *(optional)* | `--with-autopilot` / `tilelang_harness.autopilot` | Strong-constraint full-node orchestration with search-tree queues and worktrees for automated multi-operator batch pipelines. |
 
@@ -97,24 +97,23 @@ Run `npx github:tile-ai/tilelang-harness targets` to inspect discovered targets.
 
 ## Quick Start
 
-### 1. Install Agent Skills (`npx`, Node.js >= 18)
+### 1. Install the CLI and agent skills (Node.js 18+)
+
+Run this once in an interactive terminal:
 
 ```bash
-# Interactive installer (choose Global/Local scope and agent hosts)
 npx github:tile-ai/tilelang-harness
-
-# Lean global install (backend-agnostic core skills only; zero vendor files, zero Autopilot files)
-npx github:tile-ai/tilelang-harness init --global --host codex,claude-code
-
-# Include Huawei Ascend NPU backend skills (loaded from targets/ascend/skills/)
-npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend
-
-# Opt in to Autopilot Mode for automated multi-operator batch pipelines
-npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend --with-autopilot
-
-# Verify installation and local runtime
-npx github:tile-ai/tilelang-harness doctor
 ```
+
+The wizard lets you choose Global or Local for the **skills**, then select one or more agent hosts. After you confirm, it installs the same CLI revision into npm’s global prefix and writes the selected skills. You can then run `tilelang-harness` directly. To include Ascend skills on the first install, use `npx github:tile-ai/tilelang-harness setup --target ascend`.
+
+For unattended setup, give the skill scope and hosts explicitly:
+
+```bash
+npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --host codex --target ascend
+```
+
+Add `--with-autopilot` for batch workflows. Once the CLI is installed, use `tilelang-harness init` to configure skills in another repository.
 
 Supported coding agent hosts:
 
@@ -127,32 +126,48 @@ Supported coding agent hosts:
 
 The installer tracks managed files in `manifest.json`, supports transactional `upgrade` / `resume` / `rollback` / `uninstall`, and never mutates `.gitignore` or user files.
 
-### 2. Install & Use the Python Package (`tl-harness`)
+### 2. Run offline analysis (`tilelang-harness`)
 
-Requires Python >= 3.10 (zero third-party core dependencies):
+The npm command runs the bundled modules with Python 3.10+ from your environment.
+
+In a Python-only container, copy the installed optimize skill’s complete `runtime/` directory, put its `python/` on `PYTHONPATH`, and use `python -m tilelang_harness kb --query roofline`. The same module accepts `profile` and `roofline`.
 
 ```bash
-pip install -e .
+tilelang-harness kb --query roofline
+tilelang-harness profile --target ascend --path ./profile --list-views
 ```
 
 All offline CLI commands emit one canonical JSON envelope `{"operation","target","ok","result","error"}` and isolate runtime logs under `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (`--project` defaults to `_adhoc`; `--run` defaults to a per-process ID; disable with `--no-history`):
 
 ```bash
 # 1. Compute roofline MFU / BWU and bottleneck classification for a target backend
-tl-harness roofline --target ascend --device <device-id> \
+tilelang-harness roofline --target ascend --device <device-id> \
   --ops 1000000000 --bytes-moved 40000000 --duration-ms 2.5
 
 # 2. Query, read, or distill via the pluggable knowledge backend (local / custom RAG / none)
-tl-harness kb --query "roofline" --limit 10
-tl-harness kb --read "core/foundations/eval-invariants.md"
-tl-harness kb --target ascend --distill '{"title":"Align tile to cache line","kind":"pattern","summary":"Avoid split loads on tail tiles"}'
+tilelang-harness kb --query "roofline" --limit 10
+tilelang-harness kb --read "core/foundations/eval-invariants.md"
+tilelang-harness kb --target ascend --distill '{"title":"Align tile to cache line","kind":"pattern","summary":"Avoid split loads on tail tiles"}'
 
 # Swap in your own RAG/vector KB or disable built-in KB when using an external MCP:
-TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tl-harness kb --query "tiling"
-TILELANG_HARNESS_KB_BACKEND=none tl-harness kb --query "tiling"
+TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb" tilelang-harness kb --query "tiling"
+TILELANG_HARNESS_KB_BACKEND=none tilelang-harness kb --query "tiling"
 ```
 
 ---
+
+### Run the device benchmark
+
+After a local Codex install with `--target ascend`, activate the operator environment and run the starter from the workspace root.
+
+```sh
+skill="$PWD/.agents/skills/tilelang-optimize"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$skill/runtime/python${PYTHONPATH:+:$PYTHONPATH}"
+cp "$skill/templates/bench_template.py" "$skill/templates/candidate.py" .
+python bench_template.py --target ascend --device npu --freeze
+python bench_template.py --target ascend --device npu --profile
+```
 
 ## Pluggable Knowledge Base (`tilelang_harness.kb`)
 

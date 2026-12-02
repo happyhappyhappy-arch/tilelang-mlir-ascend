@@ -4,11 +4,9 @@ Rules for developing [`tile-ai/tilelang-harness`](https://github.com/tile-ai/til
 
 ## Architecture Boundaries
 
-TileLang Harness uses a strict three-layer architecture with one-way dependencies (see [docs/architecture.md](docs/architecture.md)):
+The npm command `tilelang-harness` manages skills and dispatches the offline `kb`, `profile` and `roofline` operations. The Python core uses the standard library. Native operator scripts and pytest import `tilelang_harness.bench` for evaluation. See [the architecture](docs/architecture.md).
 
-- **Layer 0 · Core Toolkit (`python/tilelang_harness/{spi,core,kb}`, `cli.py`, `mcp.py`)**: Pure Python >= 3.10 stdlib only. Provides five deterministic primitives (`eval`, `profile`, `roofline`, `verify`, `kb`) over one canonical JSON envelope via `tl-harness` CLI and stdio MCP.
-- **Layer 1 · Ultra-Thin Skills (`assets/skills/{tilelang-optimize,tilelang-distill}`)**: Concise (~30–45 line), English-first, backend-agnostic skills installed via `npx`. `.agents/skills/` mirrors `assets/skills/` via symlinks.
-- **Layer 2 · Optional Autopilot (`python/tilelang_harness/autopilot/` + `assets/skills/tilelang-autopilot`)**: Strictly opt-in workflow orchestration (`--with-autopilot`). Layer 0 MUST NEVER import `autopilot/`.
+Hardware packs implement independent runtime, parser and hardware catalog roles. Keep the core independent of optional Autopilot orchestration. Install Autopilot with `--with-autopilot`. Keep the shared workflow skills concise and backend agnostic.
 
 ## Zero-Vendor-Leakage & Target Isolation
 
@@ -19,7 +17,7 @@ TileLang Harness uses a strict three-layer architecture with one-way dependencie
 
 ## Runtime Root & Repository Hygiene
 
-- Runtime logs, distilled knowledge cards, and autopilot state live lazily under `.tilelang-harness/<project>/` (`--project` defaults to `_adhoc`; runs isolate under `runs/<run-id>/history.jsonl`). Never require upfront `project.json` ceremony for Layer 0.
+- Runtime logs, distilled knowledge cards, and autopilot state live lazily under `.tilelang-harness/<project>/` (`--project` defaults to `_adhoc`; runs isolate under `runs/<run-id>/history.jsonl`). Never require upfront `project.json` ceremony for standard evaluation.
 - Never commit private machine paths, local workspace records, or hardcoded external repository commits. External dependency versions belong to user runtime environments.
 - Keep `docs/` focused on four user-facing specs: [architecture.md](docs/architecture.md), [adding-a-target.md](docs/adding-a-target.md), [custom-kb.md](docs/custom-kb.md), and [ROADMAP.md](docs/ROADMAP.md).
 

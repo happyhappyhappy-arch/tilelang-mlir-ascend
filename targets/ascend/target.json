@@ -4,8 +4,9 @@
   "display_name": "Huawei Ascend NPU Target",
   "status": "active",
   "adapter": "adapter.py:create_plugin",
-  "capabilities": ["measure", "profile", "roofline", "verify", "knowledge"],
+  "capabilities": ["runtime", "profile_parse", "roofline", "knowledge"],
   "hardware_catalog": "hardware",
+  "skills_dir": "skills",
   "knowledge_dir": "knowledge",
   "description": "Ascend NPU measurement, msprof trace analysis and Ascend 950 roofline data."
 }

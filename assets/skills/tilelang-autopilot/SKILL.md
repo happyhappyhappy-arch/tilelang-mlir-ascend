@@ -5,7 +5,7 @@ description: Coordinate opt-in bulk TileLang optimization across models and oper
 
 # TileLang Autopilot
 
-Enable Layer 2 with `--with-autopilot` when coordinating a batch. Give each model/operator workstream a project slug and a coordinator ID. Run the commands from the workspace root with the TileLang Harness Python package installed.
+Enable Autopilot with `--with-autopilot` when coordinating a batch. Give each model/operator workstream a project slug and a coordinator ID. Run the commands from the workspace root with the installed optimize skill’s `runtime/python` on `PYTHONPATH`.
 
 ```sh
 project=model-a-attention
@@ -18,8 +18,8 @@ python -m tilelang_harness.autopilot search --workspace . --project "$project" -
 
 The project and search ledger live under `.tilelang-harness/<project>/`. Resume with `project --workspace . list` and `search --workspace . --project "$project" show`. For each candidate, set `TILELANG_HARNESS_PROJECT` and `TILELANG_HARNESS_RUN` so the measurements share a run history.
 
-1. Query `tl-harness kb` for relevant mechanisms and use `tl-harness verify` against an independent reference for every required case.
-2. Measure passing candidates with `tl-harness eval`. Use `tl-harness profile` and `tl-harness roofline` to test the hypothesis. Pass the selected backend with `--target` on each primitive.
+1. Query `tilelang-harness kb` and run the native bench exam against the independent reference.
+2. Use paired case measurements, `tilelang-harness profile` on saved artifacts, and `tilelang-harness roofline` to test the hypothesis.
 3. Record decisions and evidence with the same workspace, project and owner. Use a stable `event_id` in each operation JSON so retries are idempotent.
 4. For concurrent workers, apply a `queue-enable` operation with the workspace-relative authority file and approved `max_parallel`. Apply `enqueue` records with dependencies, then inspect `search --workspace . --project "$project" ready` before admitting work. Give each writable candidate its own registered worktree.
 

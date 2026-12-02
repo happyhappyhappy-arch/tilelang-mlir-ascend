@@ -13,7 +13,7 @@ Covers standalone and fused Softmax, RMSNorm, LayerNorm, TopK, and row-wise or s
 ## 1. Core Design Principles
 
 1. **Optimize for memory bandwidth utilization (BWU)**:
-   - Most standalone reductions and normalizations are strongly memory-bound. Start with `tl-harness roofline` to compute the minimum theoretical off-chip traffic (ideally one read of input + weights and one write of output).
+   - Most standalone reductions and normalizations are strongly memory-bound. Start with `tilelang-harness roofline` to compute the minimum theoretical off-chip traffic (ideally one read of input + weights and one write of output).
    - Eliminate extra off-chip passes: if a row fits in on-chip SRAM/registers, fuse load -> `FP32` reduction -> normalize/scale -> epilogue (e.g., residual add or quantize) -> cast/store in a single pass.
 2. **Handle long reduction dimensions cleanly**:
    - When the reduction dimension exceeds single-tile on-chip capacity, use numerically stable online algorithms (online Softmax, Welford variance) or a two-stage hierarchical reduction rather than spilling intermediates per element.

@@ -26,11 +26,10 @@ def plugin():
 
 def test_spi_and_lazy_load(plugin):
     for obj, protocol in [(plugin, spi.TargetPlugin), (plugin.hardware, spi.HardwareCatalog),
-                          (plugin.measurement, spi.MeasurementBackend), (plugin.profiler, spi.ProfileBackend),
-                          (plugin.verifier, spi.TargetVerifier)]:
+                          (plugin.runtime, spi.DeviceRuntimeHooks), (plugin.parser, spi.ProfileParser)]:
         assert isinstance(obj, protocol)
     assert plugin.manifest.root == PACK and plugin.name == "ascend"
-    assert set(plugin.manifest.capabilities) == {"measure", "profile", "roofline", "verify", "knowledge"}
+    assert set(plugin.manifest.capabilities) == {"runtime", "profile_parse", "roofline", "knowledge"}
     probe = """
 import sys
 from tilelang_harness import spi
@@ -128,19 +127,19 @@ def test_msprof_tables_and_directory(plugin, tmp_path):
         # The vendor exporter writes a BOM and may leave a trailing delimiter.
         end = "," if name != "L2Cache" else ""
         path.write_text(f'{col1},{col2}{end}\n"{value1}",{value2}{end}\n', encoding="utf-8-sig")
-        row = plugin.profiler.parse_trace(path)
+        row = plugin.parser.parse_trace(path)
         assert row == {"backend": "ascend", "source": str(path), "kind": "msprof_csv", "table": name,
                        "rows": [{col1: value1, col2: value2}]}
         expected[path.name] = row
     trace = run / "trace.json"
     trace.write_text(json.dumps([event("Region1", "VECTOR", 0, 1)]))
-    expected[trace.name] = plugin.profiler.parse_trace(trace)
+    expected[trace.name] = plugin.parser.parse_trace(trace)
     for directory in (tmp_path, run):
-        assert plugin.profiler.parse_trace(directory) == {
+        assert plugin.parser.parse_trace(directory) == {
             "backend": "ascend", "kind": "msprof_directory", "source": str(directory), "files": expected}
     (tmp_path / "OPPROF_1").mkdir()
     with pytest.raises(ValueError, match="multiple"):
-        plugin.profiler.parse_trace(tmp_path)
+        plugin.parser.parse_trace(tmp_path)
 
 
 @pytest.mark.parametrize("compressed", [False, True])
@@ -155,7 +154,7 @@ def test_mark_stamp(plugin, tmp_path, compressed):
     raw = json.dumps(events if compressed else {"traceEvents": events}).encode()
     path = tmp_path / ("trace.json.gz" if compressed else "trace.json")
     path.write_bytes(gzip.compress(raw) if compressed else raw)
-    r = plugin.profiler.parse_trace(path)
+    r = plugin.parser.parse_trace(path)
     assert r["kind"] == "mark_stamp" and r["backend"] == "ascend" and r["source"] == str(path)
     assert r["pipe_busy_summary"]["CUBE"] == {"cores_seen": 2, "mean_busy_us": 3, "min_busy_us": 1,
                                               "max_busy_us": 5}
@@ -176,20 +175,20 @@ def test_instr_timeline(plugin, tmp_path):
               event("BARRIER", "SCALAR", 1, 1), event("SYNC_ALL", "SCALAR", 3, 2),
               event("MMAD", "CUBE", 2, 7, code="matmul.asc:13"), event("SET_FLAG", "CUBE", 9, 1)]
     trace.write_text(json.dumps(events))
-    r = plugin.profiler.parse_trace(trace)
+    r = plugin.parser.parse_trace(trace)
     assert r["kind"] == "instr_timeline" and r["total_wait_us"] == 8
     assert len(r["top_waits"]) == 4 and r["top_waits"][0] == {
         "name": "WAIT_FLAG", "pipe": "MTE2", "source_loc": "kernel.asc:8", "count": 2,
         "total_us": 4, "mean_us": 2, "share_of_total_wait_pct": 50}
     assert [row["source_loc"] for row in r["top_execs"]] == ["matmul.asc:13"]
     trace.write_text(json.dumps([*events, event("Region4", "CUBE", "2", "7")]))
-    mixed = plugin.profiler.parse_trace(trace)
+    mixed = plugin.parser.parse_trace(trace)
     assert mixed["kind"] == "mixed_timeline" and mixed["top_waits"] == r["top_waits"]
     assert mixed["regions"][0]["total_us"] == 7 and mixed["top_execs"] == r["top_execs"]
 
 
 def test_bad_profiles(plugin, tmp_path):
-    parse = plugin.profiler.parse_trace
+    parse = plugin.parser.parse_trace
     with pytest.raises(FileNotFoundError):
         parse(tmp_path / "missing.json")
     with pytest.raises(ValueError):
@@ -205,46 +204,48 @@ def test_bad_profiles(plugin, tmp_path):
             parse(path)
 
 
-def test_offline_profile_hooks(plugin, tmp_path):
-    trace = tmp_path / "trace.json"
-    calls = []
+def test_offline_pages(plugin, tmp_path):
+    path = tmp_path / "L2Cache.csv"
+    path.write_text("index\n" + "\n".join(str(i) for i in range(25)))
+    assert plugin.parser.list_views(path) == ["summary", "L2Cache"]
+    assert plugin.parser.parse(path, view="L2Cache", offset=20, limit=2)["rows"] == [
+        {"index": "20"}, {"index": "21"}]
 
-    def collect(fn, *, output_dir):
-        fn()
-        trace.write_text(json.dumps([event("MMAD", "CUBE", 0, 7, code="k.asc:1")]))
-        assert output_dir == tmp_path
-        return trace
 
-    report = plugin.profiler.profile(lambda: calls.append(1), output_dir=tmp_path, profile_fn=collect)
-    assert report == plugin.profiler.profile(lambda: pytest.fail("offline replay ran fn"), trace_path=trace)
-    assert calls == [1] and report["kind"] == "instr_timeline"
+def test_bench_capture_directory(plugin, tmp_path):
+    capture = tmp_path / "profile" / ("a" * 32) / "0"
+    capture.mkdir(parents=True)
+    (capture / "trace.json").write_text(json.dumps([event("MMAD", "CUBE", 0, 7, code="k.asc:1")]))
+    page = plugin.parser.parse(tmp_path / "profile", view="instr_timeline")
+    assert page["rows"][0]["value"]["name"] == "MMAD"
+    assert page["rows"][0]["file"].endswith("0/trace.json")
 
 
 def test_measurement_hooks(plugin):
     calls, ticks = [], iter([0, .125, 1, 1.25])
     sync = lambda: calls.append("sync")
-    backend = type(plugin.measurement)(sync_fn=sync)
+    backend = type(plugin.runtime)(sync_fn=sync)
     backend.synchronize()
     report = backend.measure(lambda: calls.append("fn"), warmup=1, repeats=2, timer_fn=ticks.__next__)
     assert calls == ["sync", "fn", "sync", "fn", "sync", "fn", "sync"]
     assert report == {"backend": "ascend", "unit": "ms", "warmup": 1, "repeats": 2,
                       "samples_ms": [125, 250], "median_ms": 187.5, "mean_ms": 187.5,
                       "min_ms": 125, "max_ms": 250}
-    assert plugin.measurement.measure(lambda: 4, warmup=0, repeats=1,
+    assert plugin.runtime.measure(lambda: 4, warmup=0, repeats=1,
                                       measure_fn=lambda fn: fn())["samples_ms"] == [4]
     for opts in ({"warmup": True}, {"repeats": False}, {"warmup": -1}, {"repeats": 0}, {"repeats": 1.5}):
         with pytest.raises(ValueError):
-            plugin.measurement.measure(lambda: None, **opts)
+            plugin.runtime.measure(lambda: None, **opts)
 
 
 def test_no_runtime(plugin, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch_npu", None)
-    env = plugin.verifier.check_environment()
+    env = plugin.runtime.check_environment()
     assert env["torch_npu"] is env["npu_available"] is env["ok"] is False
     assert env["device_count"] == 0 and env["reason"] and env["platform"] and env["python"]
     assert "cann_home" in env and isinstance(env["msprof_available"], bool)
-    for run in (plugin.measurement.synchronize, lambda: plugin.measurement.measure(lambda: None),
-                lambda: plugin.profiler.profile(lambda: None)):
+    for run in (plugin.runtime.synchronize, lambda: plugin.runtime.measure(lambda: None),
+                lambda: plugin.runtime.capture_profile(lambda: None, None)):
         with pytest.raises(RuntimeError, match="torch_npu unavailable"):
             run()
 
@@ -268,16 +269,16 @@ def test_runtime_capture(plugin, monkeypatch, tmp_path):
         profiler=SimpleNamespace(profile=profile, ProfilerActivity=SimpleNamespace(NPU="NPU")),
     )
     monkeypatch.setitem(sys.modules, "torch_npu", runtime)
-    report = plugin.profiler.profile(lambda: calls.append("fn"), output_dir=tmp_path)
+    report = plugin.parser.parse_trace(plugin.runtime.capture_profile(lambda: calls.append("fn"), tmp_path))
     assert calls == ["start", "fn", "sync", "stop", "export"]
     assert report["kind"] == "chrome_trace" and Path(report["source"]).is_file()
     calls.clear()
-    measured = plugin.measurement.measure(lambda: calls.append("fn"), warmup=1, repeats=2)
+    measured = plugin.runtime.measure(lambda: calls.append("fn"), warmup=1, repeats=2)
     assert calls == ["fn", "sync", "fn", "sync", "fn", "sync"] and measured["min_ms"] >= 0
 
 
 def test_output_verification(plugin):
-    verify = plugin.verifier.verify_output
+    verify = plugin.runtime.verify_output
     tensor = SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: [1, 1.5]))
     assert verify({"x": tensor}, {"x": (1, 2)}, atol=0.5) == {
         "ok": True, "checked_elements": 2, "max_abs_err": 0.5, "max_rel_err": 0.25,
@@ -292,7 +293,7 @@ def test_output_verification(plugin):
 
 
 def test_fallback_detection(plugin, tmp_path):
-    check = plugin.verifier.check_no_aicpu_fallback
+    check = plugin.runtime.check_no_aicpu_fallback
     assert check(["MMAD", {"engine": "AICORE"}]) == {
         "ok": True, "aicpu_status": "not_used", "matches": [], "reason": None}
     text = "AICPU ai_cpu libaicpu_kernels.so AICPU_tf_kernels AICPU_CUST_KERNELS"
@@ -335,3 +336,103 @@ def test_knowledge_cards():
         assert fields["arch"] == "[Ascend950]" and fields["status"] == "active"
         for link in re.findall(r"\]\((?!https?://)([^)#]+)(?:#[^)]*)?\)", text):
             assert (card.parent / link).is_file(), (card, link)
+
+
+def test_runtime_event_flush_and_clocks(plugin, monkeypatch):
+    calls = []
+
+    class Event:
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+
+        def record(self):
+            calls.append("record")
+
+        def synchronize(self):
+            calls.append("end sync")
+
+        def elapsed_time(self, end):
+            return 0.125
+
+    npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0,
+                          get_device_properties=lambda i: SimpleNamespace(l2_cache_size=32),
+                          Event=Event, synchronize=lambda: calls.append("sync"))
+    buffer = SimpleNamespace(device=SimpleNamespace(index=0), fill_=lambda _: calls.append("fill"))
+
+    def allocate(size, **kwargs):
+        assert size == 64 and kwargs == {"device": "npu", "dtype": "uint8"}
+        calls.append("allocate")
+        return buffer
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(empty=allocate, uint8="uint8"))
+    runtime = type(plugin.runtime)()
+    assert runtime.flush_cache() and runtime.flush_cache()
+    assert runtime.read_clocks_mhz() is None
+    assert runtime.time_callable(lambda: calls.append("kernel")) == .125
+    assert calls == ["allocate", "fill", "sync", "fill", "sync", "record", "kernel", "record", "end sync"]
+
+
+@pytest.mark.parametrize("events,allowed", [
+    ([], False), ([{"ph": "X", "cat": "kernel", "name": "MMAD"}], True),
+    ([{"ph": "X", "cat": "kernel", "name": "AICPU"}], False)])
+def test_fallback_requires_device_events(plugin, monkeypatch, events, allowed):
+    def capture(fn, directory):
+        path = directory / "trace.json"
+        path.write_text(json.dumps({"traceEvents": events}))
+        return path
+
+    monkeypatch.setattr(plugin.runtime, "capture_profile", capture)
+    assert plugin.runtime.check_fallback(lambda: None)["ok"] is allowed
+
+
+def test_unknown_cache_and_override(plugin, monkeypatch):
+    allocations = []
+    buffer = SimpleNamespace(fill_=lambda value: None)
+    npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0,
+                          get_device_name=lambda _: "other", synchronize=lambda: None)
+    def allocate(size, **kwargs):
+        allocations.append(size)
+        if size == 1024:
+            raise RuntimeError("NPU out of memory")
+        return buffer
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(empty=allocate, uint8="uint8"))
+    runtime = type(plugin.runtime)(catalog=plugin.hardware)
+    monkeypatch.delenv("TILELANG_HARNESS_FLUSH_BYTES", raising=False)
+    assert runtime.flush_cache() is False and allocations == [128 * 1024**2]
+    monkeypatch.setenv("TILELANG_HARNESS_FLUSH_BYTES", "512")
+    assert runtime.flush_cache() and allocations[-1] == 512
+    monkeypatch.setenv("TILELANG_HARNESS_FLUSH_BYTES", "1024")
+    assert not runtime.flush_cache() and not runtime.flush_cache() and allocations.count(1024) == 1
+    monkeypatch.setenv("TILELANG_HARNESS_FLUSH_BYTES", "-1")
+    with pytest.raises(ValueError, match="positive"):
+        runtime.flush_cache()
+
+
+def test_profile_handler_and_fallback_categories(plugin, monkeypatch, tmp_path):
+    events = [{"ph": "X", "cat": "AI_VECTOR_CORE", "name": "Mul"}]
+    launches = []
+    def handler(directory):
+        def write(_prof):
+            path = Path(directory) / "worker" / "ASCEND_PROFILER_OUTPUT"
+            path.mkdir(parents=True)
+            (path / "trace_view.json").write_text(json.dumps({"traceEvents": events}))
+        return write
+    @contextmanager
+    def profile(*, activities, on_trace_ready):
+        yield object()
+        on_trace_ready(None)
+    npu = SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
+    profiler = SimpleNamespace(profile=profile, tensorboard_trace_handler=handler,
+                               ProfilerActivity=SimpleNamespace(NPU="NPU"))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu, profiler=profiler))
+    assert plugin.runtime.check_fallback(lambda: launches.append(1))["ok"]
+    events[0]["cat"] = "ascend_hardware"
+    events[0]["args"] = {"Task Type": "AI Core"}
+    assert plugin.runtime.check_fallback(lambda: launches.append(1))["ok"]
+    events[0]["args"] = {"Task Type": "DMA"}
+    assert not plugin.runtime.check_fallback(lambda: launches.append(1))["ok"]
+    events[0]["name"] = "aicpu"
+    assert plugin.runtime.check_fallback(lambda: launches.append(1))["aicpu_status"] == "detected"
+    assert launches == [1] * 4

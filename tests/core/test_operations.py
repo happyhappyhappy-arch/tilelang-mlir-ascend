@@ -3,7 +3,6 @@ import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -31,10 +30,10 @@ def test_append_only_history(tmp_path, monkeypatch):
     assert not path.parent.exists()
     path.parent.mkdir(parents=True)
     path.write_bytes(b'{"prior": true}\n')
-    first = ops.run_verify("cpu", env_only=True)
+    first = ops.run_kb(None, kb_backend="none")
     prior = path.read_bytes()
     assert prior.startswith(b'{"prior": true}\n')
-    failure = ops.run_verify("cpu", actual=tmp_path / "actual")
+    failure = ops.run_kb("missing")
     assert failure["error"] and failure["result"] is None
     assert path.read_bytes().startswith(prior)
     _, a, b = [json.loads(line) for line in path.read_text().splitlines()]
@@ -45,12 +44,11 @@ def test_append_only_history(tmp_path, monkeypatch):
         assert stamp.endswith("Z")
         assert datetime.fromisoformat(stamp[:-1] + "+00:00").utcoffset() == timedelta()
         assert record["response"] == response
-    assert a["arguments"] == dict(target="cpu", env_only=True, rtol=1e-3, atol=1e-3)
-    assert b["arguments"] == dict(target="cpu", env_only=False, rtol=1e-3, atol=1e-3,
-                                  actual=str(tmp_path / "actual"))
+    assert a["arguments"] == {"target": None, "kb_backend": "none"}
+    assert b["arguments"] == {"target": "missing"}
     assert not Path("history.jsonl").exists()
     with pytest.raises(OSError):
-        ops.run_verify("cpu", env_only=True, history=tmp_path)
+        ops.run_kb(None, kb_backend="none", history=tmp_path)
 
 
 def test_history_project_and_run_precedence(monkeypatch, tmp_path):
@@ -65,7 +63,7 @@ def test_history_project_and_run_precedence(monkeypatch, tmp_path):
         assert len(path.read_text().splitlines()) == 1
     monkeypatch.setenv("TILELANG_HARNESS_HISTORY", "")
     monkeypatch.setenv("TILELANG_HARNESS_RUN", "../escape")
-    report = ops.run_verify("cpu", env_only=True)
+    report = ops.run_kb(None, kb_backend="none")
     assert not report["ok"] and "invalid run" in report["error"]
     assert resolve_history_path(None) is None
     assert resolve_history_path("explicit") == Path("explicit")
@@ -75,44 +73,6 @@ def test_history_project_and_run_precedence(monkeypatch, tmp_path):
 def test_invalid_slug(value):
     with pytest.raises(ValueError, match="invalid slug"):
         validate_slug(value)
-
-
-@pytest.mark.parametrize("actual,reason,absolute", [("NaN", "non-finite value", None),
-                                                    ("1", "tolerance exceeded", 1)])
-def test_verify_metrics_and_json(tmp_path, actual, reason, absolute):
-    a, b = tmp_path / "actual", tmp_path / "expected"
-    a.write_text(actual)
-    b.write_text("0")
-    report = ops.run_verify("cpu", actual=a, expected=b, history=None)
-    assert report["ok"] is False and report["error"] is None
-    assert report["result"] == dict(ok=False, checked_elements=1, max_abs_err=absolute,
-                                    max_rel_err=None, rtol=0.001, atol=0.001, reason=reason)
-    assert json.loads(dumps_json(report)) == report
-
-
-@pytest.mark.parametrize("arguments", [{}, {"expected": "only"}, {"actual": "only"},
-                                       {"actual": "a", "expected": "b", "env_only": True}])
-def test_invalid_verify_modes(arguments):
-    report = ops.run_verify("cpu", history=None, **arguments)
-    assert report["ok"] is False and report["result"] is None and report["error"]
-
-
-def test_file_and_backend_errors(tmp_path, monkeypatch):
-    path = tmp_path / "data"
-    for invalid_input in [None, "{"]:
-        if invalid_input:
-            path.write_text(invalid_input)
-        report = ops.run_verify("cpu", actual=path, expected=path, history=None)
-        assert report["error"] and report["result"] is None
-    for ref in ["bad", "builtins:None", "builtins:len", "builtins:missing"]:
-        assert ops.run_eval("cpu", ref, history=None)["ok"] is False
-    plugin = SimpleNamespace(profiler=None, hardware=None,
-                             verifier=SimpleNamespace(check_environment=lambda: {"ok": False, "ready": 0}))
-    monkeypatch.setattr(ops, "load_target", lambda *args: plugin)
-    assert "profil" in ops.run_profile("cpu", "bad", history=None)["error"]
-    assert "roofline" in ops.run_roofline("cpu", "x", 1, 2, 1, history=None)["error"]
-    report = ops.run_verify("cpu", env_only=True, history=None)
-    assert report["error"] is None and report["ok"] is False and report["result"]["ready"] == 0
 
 
 @pytest.fixture

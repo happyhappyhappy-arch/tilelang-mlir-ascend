@@ -1,8 +1,12 @@
+import { installGlobalCli } from './install-cli.mjs';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import {
   adoptLegacy,
   applyUpgrade,
   discoverTargets,
+  detectPython,
   doctorWorkspace,
   getPackageInfo,
   installWorkspace,
@@ -22,6 +26,23 @@ import {
 } from './hosts.mjs';
 import { renderBanner, runInteractiveInstallPrompt } from './prompt.mjs';
 
+async function runOffline(argv, streams) {
+  const script = fileURLToPath(new URL('../python/offline.py', import.meta.url));
+  const interpreter = detectPython();
+  if (!interpreter.supported) throw new Error('Offline analysis requires Python 3.10 or newer on PATH');
+  const [python, ...prefix] = interpreter.command.split(' ');
+  const child = spawn(python, [...prefix, script, ...argv], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  child.stdout.pipe(streams.stdout, { end: false });
+  child.stderr.pipe(streams.stderr, { end: false });
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (status) => resolve(status ?? 1));
+  });
+}
+
 function formatHelp(pkg) {
   return `${pkg.name} v${pkg.version} — Multi-Backend TileLang Harness CLI
 
@@ -30,7 +51,11 @@ Usage:
   tilelang-harness <command> [options]
 
 Commands:
+  setup       Install the CLI globally and select agent skills (default in TTY)
   init        Install TileLang Harness skills and instructions (global or local)
+  profile     Inspect saved profiler output
+  roofline    Calculate hardware utilization and performance bounds
+  kb          Search, read or distill knowledge cards
   targets     List discovered hardware targets (active and placeholder)
   doctor      Check installation integrity and local runtime
   upgrade     Plan or apply a managed transactional upgrade
@@ -48,8 +73,8 @@ Common Options:
       --host <name>       Target host: codex | antigravity | claude-code | agent
                           Aliases: agy, claude, .agent, generic
                           (init accepts comma-separated or repeated --host)
-      --target <list>     Hardware target(s) to install (default: cpu; e.g. ascend, cpu,ascend)
-      --with-autopilot    Also install the Layer 2 tilelang-autopilot skill (default: off)
+      --target <list>     Hardware target(s) to install (default: core skills only)
+      --with-autopilot    Also install the tilelang-autopilot skill (default: off)
   -y, --yes               Skip interactive prompts and use defaults
       --json              Output machine-readable JSON
   -h, --help              Show help
@@ -58,10 +83,11 @@ Common Options:
 Examples:
   npx github:tile-ai/tilelang-harness
   npx github:tile-ai/tilelang-harness targets
-  npx github:tile-ai/tilelang-harness init --global --host codex,claude-code
-  npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend
-  npx github:tile-ai/tilelang-harness init --local --dir /path/to/repo --target ascend --with-autopilot
-  npx github:tile-ai/tilelang-harness doctor
+  npx github:tile-ai/tilelang-harness setup --global --host codex,claude-code
+  npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --target ascend
+  npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --target ascend --with-autopilot
+  tilelang-harness init --local --dir /path/to/another/repo  (configure skills with the installed CLI)
+  tilelang-harness doctor
   npx github:tile-ai/tilelang-harness upgrade --plan --global --host codex
   npx github:tile-ai/tilelang-harness upgrade --apply <PLAN_ID> --global --host codex
   npx github:tile-ai/tilelang-harness rollback <TRANSACTION_ID> --global --host codex
@@ -301,6 +327,7 @@ export async function main(
   };
   const pkg = getPackageInfo();
   try {
+    if (['kb', 'profile', 'roofline'].includes(argv[0])) return await runOffline(argv, streams);
     const { command: rawCommand, args, flags } = parseArgs(argv);
 
     if (flags.version && !rawCommand) {
@@ -316,7 +343,7 @@ export async function main(
     let command = rawCommand;
     if (!command) {
       if (interactive && !flags.json && !flags.yes) {
-        command = 'init';
+        command = 'setup';
       } else {
         streams.stdout.write(formatHelp(pkg));
         return 0;
@@ -362,7 +389,8 @@ export async function main(
       return 0;
     }
 
-    if (command === 'init') {
+    if (command === 'setup' || command === 'init') {
+      if (flags.dryRun) throw new Error('use --check to preview an installation');
       // Validate requested targets upfront before any prompt or writes.
       const resolvedTargets = parseTargetList(flags.targets);
       let hostFlags = flags.hosts;
@@ -375,6 +403,9 @@ export async function main(
         && !flags.check;
 
       if (shouldPrompt) {
+        if (command === 'setup') {
+          streams.stdout.write('Setup installs the tilelang-harness CLI globally through npm. Choose where to install the agent skills.\n');
+        }
         const prompted = await runInteractiveInstallPrompt({
           pkg,
           stdin: streams.stdin,
@@ -409,6 +440,10 @@ export async function main(
           withAutopilot: flags.withAutopilot,
           checkOnly: true,
         });
+      }
+      if (command === 'setup' && !flags.check) {
+        installGlobalCli(io.env ?? process.env);
+        if (!flags.json) streams.stdout.write('✔ Global CLI installed: tilelang-harness\n');
       }
       const results = layouts.map((layout) =>
         installWorkspace({
@@ -446,11 +481,11 @@ export async function main(
         }
         if (!flags.check) {
           streams.stdout.write('\nNext steps:\n');
-          streams.stdout.write('  • Open any kernel repository and start with $tilelang-optimize (or run `tl-harness --help`)\n');
+          streams.stdout.write('  • Open any kernel repository and start with $tilelang-optimize (or run `tilelang-harness --help`)\n');
           streams.stdout.write('  • Exclude ".tilelang-harness/" in .git/info/exclude (or .gitignore) to keep local runs and distilled KB untracked\n');
           streams.stdout.write('  • Run "tilelang-harness targets" to see active and placeholder backends\n');
           if (flags.withAutopilot) {
-            streams.stdout.write('  • For Layer 2 bulk pipelines, use $tilelang-autopilot with .tilelang-harness/<project>/\n');
+            streams.stdout.write('  • For bulk Autopilot pipelines, use $tilelang-autopilot with .tilelang-harness/<project>/\n');
           }
           streams.stdout.write('  • Run "tilelang-harness doctor" to verify your setup\n');
         }

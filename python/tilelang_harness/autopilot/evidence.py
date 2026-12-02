@@ -39,7 +39,7 @@ def resolve_backend_spec(execution, *, backend_specs=None, targets_dir=None, inc
         spec = BackendSpec("cpu", "cpu_wall_ms")
     else:
         target = spi.discover_targets(targets_dir=targets_dir, include_entry_points=include_entry_points).get(backend)
-        measurable = target and target.status == "active" and "measure" in target.capabilities
+        measurable = target and target.status == "active" and "runtime" in target.capabilities
         metric = execution.get("metric", "median_ms" if measurable else None)
         require(isinstance(metric, str) and metric.strip(), "unsupported execution backend")
         spec = BackendSpec(backend, metric, execution.get("requires_device_receipt", False))

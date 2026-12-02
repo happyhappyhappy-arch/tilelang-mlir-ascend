@@ -14,17 +14,16 @@ PYTHON = Path(__file__).resolve().parents[2] / "python"
 
 @pytest.mark.parametrize("subprocess_mode", [False, True], ids=["cli.main", "python-m"])
 @pytest.mark.parametrize("verb, flags, key", [
-    ("eval", ["--fn", "builtins:list", "--warmup", "0", "--repeats", "2"], "samples_ms"),
-    ("profile", ["--fn", "builtins:print", "--output-dir", "report"], "top_functions"),
-    ("roofline", ["--device", "generic-cpu", "--ops", "1", "--bytes-moved", "0",
-                  "--duration-ms", "1", "--dtype", "fp16", "--engine", "test"], "arithmetic_intensity"),
-    ("verify", ["--env-only"], "python"),
+    ("profile", ["--path", "OpBasicInfo.csv"], "rows"),
+    ("roofline", ["--device", "ascend950dt-32", "--ops", "1", "--bytes-moved", "0",
+                  "--duration-ms", "1", "--dtype", "fp16"], "arithmetic_intensity"),
     ("kb", [], "paths"),
 ])
 def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, flags, key):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
-    argv = [verb, "--target", "cpu", "--project", "suite", "--run", verb, *flags]
+    Path("OpBasicInfo.csv").write_text("op\nexample\n")
+    argv = [verb, "--target", "ascend", "--project", "suite", "--run", verb, *flags]
     if subprocess_mode:
         run = subprocess.run([sys.executable, "-m", "tilelang_harness", *argv],
                              env={**os.environ, "PYTHONPATH": str(PYTHON)},
@@ -37,15 +36,8 @@ def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, fl
     assert len(output.splitlines()) == 1
     envelope = json.loads(output)
     report = envelope["result"]
-    assert envelope == dict(operation=verb, target="cpu", ok=True, result=report, error=None)
+    assert envelope == dict(operation=verb, target="ascend", ok=True, result=report, error=None)
     assert key in report
-    if verb == "eval":
-        assert len(report[key]) == 2
-    if verb == "profile":
-        assert json.loads(Path("report/cpu_profile.json").read_text()) == report
-    if verb == "roofline":
-        assert report[key] is None
-        assert (report["dtype"], report["engine"]) == ("fp16", "test")
     record = json.loads(Path(".tilelang-harness", "suite", "runs", verb, "history.jsonl").read_text())
     assert record["arguments"]["project"] == "suite" and record["arguments"]["run"] == verb
     assert not Path("history.jsonl").exists()
@@ -56,7 +48,7 @@ def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, fl
 @pytest.mark.parametrize("flag", ["--project", "--run"])
 def test_invalid_scope_prevents_execution(flag, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    args = ["profile", "--target", "cpu", "--fn", "builtins:list", "--output-dir", "profile"]
+    args = ["profile", "--target", "ascend", "--path", "missing"]
     assert cli.main(args + [flag, "../escape", "--history", "explicit"]) == 1
     envelope = json.loads(capsys.readouterr().out)
     assert not envelope["ok"] and f"invalid {flag[2:]}" in envelope["error"]
@@ -66,7 +58,7 @@ def test_invalid_scope_prevents_execution(flag, tmp_path, monkeypatch, capsys):
 def test_history_switches_and_write_failure(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TILELANG_HARNESS_HISTORY", "env/history")
-    args = ["kb", "--target", "cpu"]
+    args = ["kb", "--target", "ascend"]
     assert cli.main(args) == 0
     original = Path("env/history").read_bytes()
     assert cli.main(args + ["--history", "flag/history"]) == 0
@@ -83,7 +75,7 @@ def test_history_switches_and_write_failure(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("target", ["cuda", "rocm", "unknown-slot"])
-@pytest.mark.parametrize("args", [["eval", "--fn", "builtins:list"], ["kb"]])
+@pytest.mark.parametrize("args", [["profile", "--path", "missing"], ["kb"]])
 def test_target_errors_and_exit_codes(tmp_path, target, args, capsys):
     history = tmp_path / "log"
     assert cli.main([*args, "--target", target, "--history", str(history)]) == 1
@@ -93,19 +85,6 @@ def test_target_errors_and_exit_codes(tmp_path, target, args, capsys):
     if target == "unknown-slot":
         assert "unknown target" in envelope["error"]
     assert json.loads(history.read_text())["response"] == envelope
-
-
-def test_verify_exit_and_tolerances(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    Path("actual").write_text("1")
-    Path("expected").write_text("0")
-    args = ["verify", "--target", "cpu", "--actual", "actual", "--expected", "expected", "--no-history"]
-    assert cli.main(args) == 1
-    envelope = json.loads(capsys.readouterr().out)
-    assert envelope["ok"] is envelope["result"]["ok"] is False
-    assert envelope["error"] is envelope["result"]["max_rel_err"] is None
-    assert cli.main(args + ["--rtol", "0", "--atol", "1"]) == 0
-    assert json.loads(capsys.readouterr().out)["result"]["ok"] is True
 
 
 def test_package_boundary():

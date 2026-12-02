@@ -2,7 +2,7 @@
 
 Target-agnostic foundations, algorithmic operator-family playbooks, and card templates shared across all backends. Hardware-specific micro-architecture patterns and falsified directions live under `targets/<target>/knowledge/`.
 
-Query this index and any active target's knowledge pack together via `tl-harness kb --target <target> --query "<topic>"`.
+Query this index and any active target's knowledge pack together via `tilelang-harness kb --target <target> --query "<topic>"`.
 
 ## Foundations
 

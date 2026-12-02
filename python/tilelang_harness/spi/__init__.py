@@ -4,14 +4,14 @@ from .manifest import (
     SCHEMA_VERSION, VALID_CAPABILITIES, VALID_STATUSES, TargetManifest, load_manifest,
     validate_manifest,
 )
-from .protocols import HardwareCatalog, MeasurementBackend, ProfileBackend, TargetPlugin, TargetVerifier
+from .protocols import HardwareCatalog, DeviceRuntimeHooks, ProfileParser, TargetPlugin
 from .registry import (
     default_targets_dir, discover_targets, list_active_targets, list_placeholder_targets, load_target,
 )
 
 __all__ = [
     "SCHEMA_VERSION", "VALID_CAPABILITIES", "VALID_STATUSES", "TargetManifest",
-    "load_manifest", "validate_manifest", "HardwareCatalog", "MeasurementBackend",
-    "ProfileBackend", "TargetPlugin", "TargetVerifier", "default_targets_dir",
+    "load_manifest", "validate_manifest", "HardwareCatalog", "DeviceRuntimeHooks",
+    "ProfileParser", "TargetPlugin", "default_targets_dir",
     "discover_targets", "list_active_targets", "list_placeholder_targets", "load_target",
 ]

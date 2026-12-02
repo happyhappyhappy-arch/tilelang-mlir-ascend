@@ -21,7 +21,6 @@ import {
   ALL_SKILL_NAMES,
   AUTOPILOT_SKILL_NAMES,
   CORE_SKILL_NAMES,
-  DEFAULT_TARGET,
   TARGET_SKILL_MAP,
   discoverTargets,
   inferSelectionFromManifest,
@@ -33,7 +32,6 @@ export {
   ALL_SKILL_NAMES,
   AUTOPILOT_SKILL_NAMES,
   CORE_SKILL_NAMES,
-  DEFAULT_TARGET,
   TARGET_SKILL_MAP,
   discoverTargets,
   parseTargetList,
@@ -385,11 +383,21 @@ function readBundle({ assetsRoot, packageRoot, skillNames, targets, withAutopilo
     : null;
   const names = selection?.skillNames ?? skillNames;
   const layout = { ...hostLayout, skillNames: names };
-  return {
-    selection, layout,
-    entryText: loadSourceEntry(assetsRoot, layout),
-    filesMap: collectInventory(path.join(assetsRoot, 'skills'), names, layout, selection?.skillRoots),
-  };
+  const filesMap = collectInventory(path.join(assetsRoot, 'skills'), names, layout, selection?.skillRoots);
+  if (selection) {
+    const root = packageRoot ?? PACKAGE_ROOT;
+    const entries = [];
+    for (const relative of ['python/tilelang_harness', 'knowledge', ...selection.targets.map(t => `targets/${t}`)]) {
+      const directory = path.join(root, relative);
+      if (fs.existsSync(directory)) walkFiles(directory, root, entries);
+    }
+    for (const { rel, full } of entries) {
+      if (!selection.withAutopilot && rel.startsWith('python/tilelang_harness/autopilot/')) continue;
+      if (rel.startsWith('targets/') && /^targets\/[^/]+\/(skills|examples)\//.test(rel)) continue;
+      filesMap[`${layout.skillsDir}/tilelang-optimize/runtime/${rel}`] = fs.readFileSync(full);
+    }
+  }
+  return { selection, layout, entryText: loadSourceEntry(assetsRoot, layout), filesMap };
 }
 
 export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageInfo(), selection = null) {
@@ -409,7 +417,7 @@ export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageI
     entry_sha256: sha256(Buffer.from(normalizeEol(entryText).trim(), 'utf8')),
   };
   if (layout.skillNames) manifest.skill_names = [...layout.skillNames];
-  if (selection && Array.isArray(selection.targets) && selection.targets.length > 0) {
+  if (selection && Array.isArray(selection.targets)) {
     manifest.targets = [...selection.targets];
     manifest.with_autopilot = Boolean(selection.withAutopilot);
   }
@@ -975,6 +983,38 @@ function stripHarnessBlock(existingText, blockInfo) {
   return `${before}${eol}${eol}${after}`;
 }
 
+// Only remove bytecode derived from a managed source. A runtime can also
+// contain modules added by its owner, or symlinks into another workspace.
+function runtimeBytecode(root, parsed) {
+  const prefix = `${parsed.layout.skillsDir}/tilelang-optimize/runtime/`;
+  const byDirectory = new Map();
+  for (const relative of Object.keys(parsed.files)) {
+    if (!relative.startsWith(prefix) || !relative.endsWith('.py')) continue;
+    const dir = path.posix.dirname(relative);
+    if (!byDirectory.has(dir)) byDirectory.set(dir, new Set());
+    byDirectory.get(dir).add(path.posix.basename(relative, '.py'));
+  }
+  const files = [];
+  for (const [dir, modules] of byDirectory) {
+    for (const cached of [false, true]) {
+      const directory = cached ? `${dir}/__pycache__` : dir;
+      const full = path.join(root, directory);
+      if (!lstatIfExists(full)?.isDirectory()) continue;
+      for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const match = cached
+          ? /^(.+?)\.[a-zA-Z0-9_-]+(?:\.opt-\d+)?\.py[co]$/.exec(entry.name)
+          : /^(.+)\.py[co]$/.exec(entry.name);
+        if (match && modules.has(match[1])) {
+          const relative = `${directory}/${entry.name}`;
+          files.push({ relative, fullPath: resolveManagedTarget(root, relative, parsed.layout) });
+        }
+      }
+    }
+  }
+  return files;
+}
+
 export function uninstallWorkspace({
   workspace = '.',
   scope = 'local',
@@ -1008,6 +1048,8 @@ export function uninstallWorkspace({
     }
     filesToRemove.push({ relative, fullPath: targetFile });
   }
+
+  filesToRemove.push(...runtimeBytecode(root, parsed));
 
   const instructionFile = resolveManagedTarget(root, effectiveLayout.instructionFile, effectiveLayout);
   let instructionAction = 'unchanged';
@@ -1085,18 +1127,19 @@ export function uninstallWorkspace({
   return result;
 }
 
-function detectPython() {
+export function detectPython() {
   const candidates = process.platform === 'win32'
     ? [
-        { cmd: 'py', args: ['-3', '--version'], display: 'py -3' },
         { cmd: 'python3', args: ['--version'], display: 'python3' },
         { cmd: 'python', args: ['--version'], display: 'python' },
+        { cmd: 'py', args: ['-3', '--version'], display: 'py -3' },
       ]
     : [
         { cmd: 'python3', args: ['--version'], display: 'python3' },
         { cmd: 'python', args: ['--version'], display: 'python' },
       ];
 
+  let unsupported;
   for (const candidate of candidates) {
     const res = spawnSync(candidate.cmd, candidate.args, {
       encoding: 'utf8',
@@ -1110,15 +1153,17 @@ function detectPython() {
     const major = Number(match[1]);
     const minor = Number(match[2]);
     if (major >= 3) {
-      return {
+      const found = {
         available: true,
         command: candidate.display,
         version: `${match[1]}.${match[2]}.${match[3]}`,
         supported: major > 3 || minor >= 10,
       };
+      if (found.supported) return found;
+      unsupported ??= found;
     }
   }
-  return { available: false, command: null, version: null, supported: false };
+  return unsupported ?? { available: false, command: null, version: null, supported: false };
 }
 
 function checkDirGitIgnore(dir, dirName) {
@@ -1299,6 +1344,10 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
     selection = bundle.selection;
     const expectedManifest = buildManifest(bundle.filesMap, bundle.entryText, bundle.layout, packageInfo, selection);
     const scopeFlag = effectiveLayout.scope === 'global' ? '--global' : '--local';
+    if (parsed.package_version && parsed.package_version !== packageInfo.version) {
+      upgradeAvailable = true;
+      warnings.push(`Running CLI version ${packageInfo.version}, installed skills/runtime version ${parsed.package_version}. Choose the intended CLI version, then run "tilelang-harness upgrade --plan ${scopeFlag} --host ${effectiveLayout.id}".`);
+    }
     if (!sameManagedContent(parsed, expectedManifest)) {
       upgradeAvailable = true;
       warnings.push(
@@ -1316,7 +1365,7 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
   return {
     scope: effectiveLayout.scope,
     host: effectiveLayout.id,
-    targets: Array.isArray(parsed.raw.targets) ? parsed.raw.targets : (selection ? selection.targets : null),
+    targets: inferSelectionFromManifest(parsed.raw).targets,
     with_autopilot: typeof parsed.raw.with_autopilot === 'boolean'
       ? parsed.raw.with_autopilot
       : (selection ? selection.withAutopilot : null),
@@ -1357,10 +1406,10 @@ export function doctorWorkspace({
   }
   if (!python.available) {
     warnings.push(
-      'Python 3 not found in PATH; install Python 3.10+ to run the tl-harness core toolkit and optional autopilot scripts',
+      'Python 3 not found in PATH; install Python 3.10+ to run the tilelang-harness core toolkit and optional autopilot scripts',
     );
   } else if (!python.supported) {
-    warnings.push(`Python 3.10+ recommended for tl-harness (found ${python.version})`);
+    warnings.push(`Python 3.10+ recommended for tilelang-harness (found ${python.version})`);
   }
 
   const scopesToCheck = scope === 'auto' ? ['local', 'global'] : [normalizeScope(scope)];

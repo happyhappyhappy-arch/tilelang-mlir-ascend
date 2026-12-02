@@ -8,11 +8,10 @@ See also: [Architecture](architecture.md) · [Adding a Target](adding-a-target.m
 
 ## Shipped Foundation
 
-- **Layer 0 Core Toolkit (`tl-harness` CLI & Thin MCP)**: Five deterministic primitives (`eval`, `profile`, `roofline`, `verify`, `kb`) on pure Python >= 3.10 stdlib, returning one canonical JSON envelope and logging lazily to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`.
+- **Evaluation and analysis**: Native Python bench with a frozen baseline, paired timing and run history. The npm CLI provides offline profile, roofline and knowledge queries.
 - **Active Hardware Targets**:
-  - `cpu` — Zero-dependency reference and CI target (`targets/cpu/`).
   - `ascend` — Huawei Ascend NPU target pack (`targets/ascend/`) with measurement, profiling/simulation trace tooling, verified Ascend 950 roofline catalogs, examples, and distilled micro-architecture cards.
-- **Ultra-Thin Skills & Opt-In Autopilot**: Lean Layer 1 skills (`tilelang-optimize`, `tilelang-distill`), multi-host `npx` installer (`codex`, `claude-code`, `antigravity`, `.agent`), and opt-in Layer 2 `tilelang-autopilot` (`--with-autopilot`) for multi-operator batch pipelines.
+- **Ultra-Thin Skills & Opt-In Autopilot**: Lean workflow skills (`tilelang-optimize`, `tilelang-distill`), multi-host `npx` installer (`codex`, `claude-code`, `antigravity`, `.agent`), and opt-in `tilelang-autopilot` (`--with-autopilot`) for multi-operator batch pipelines.
 - **Pluggable Knowledge Base (`tilelang_harness.kb`)**: Built-in zero-dependency `local` Markdown store, custom `KnowledgeBackend` plugin loading (`pkg.mod:factory`, file path, or entry point), and clean `none` mode for external RAG/Wiki MCP servers.
 
 ---
@@ -27,10 +26,10 @@ Graduate `targets/cuda/` and `targets/rocm/` from `placeholder` to `active` via 
 - Contributions welcome in a single PR—see [Adding a Target](adding-a-target.md).
 
 ### 2. Static Pre-Compile Verifiers
-Add fast, deterministic pre-compile static checks under `verify` so broken or infeasible schedules fail in milliseconds before invoking full backend compilation:
+Add fast, deterministic pre-compile static checks in the native bench so broken or infeasible schedules fail in milliseconds before invoking full backend compilation:
 - On-chip buffer / shared-memory capacity checks across multi-buffering stages.
 - Tile alignment, tail-mask coverage, and basic synchronization hazard checks.
-- Target-extensible rule hooks so each backend can register hardware-specific static limits without bloating Layer 0.
+- Target-extensible rule hooks so each backend can register hardware-specific static limits without bloating core.
 
 ### 3. `TileSight` Cost Model Hook
 Introduce a lightweight, pluggable schedule cost-model hook alongside `roofline`:
@@ -49,7 +48,7 @@ Expand the `tilelang_harness.kb` ecosystem beyond the built-in `local` Markdown 
 ## Medium-Term Exploration
 
 ### 5. Optional Standalone Single-Binary Engine
-Investigate packaging the deterministic Layer 0 core (CLI + Thin MCP + manifest discovery, roofline math, history logging, and KB scanner) as an optional cross-platform single binary (Linux / macOS / Windows):
+Investigate packaging the deterministic core core (CLI + manifest discovery, roofline math, history logging, and KB scanner) as an optional cross-platform single binary (Linux / macOS / Windows):
 - Eliminates local Python setup friction for lightweight IDE and coding-agent environments while preserving full Python SPI extensibility.
 - Keeps hardware catalogs, knowledge cards, and target packs externalized as plain files so updates take effect via `git pull` without binary rebuilds.
 

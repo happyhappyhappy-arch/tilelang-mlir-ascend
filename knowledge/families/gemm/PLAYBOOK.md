@@ -13,7 +13,7 @@ Covers dense GEMM, Batched GEMM (BMM), grouped GEMM, and mixed-precision / weigh
 ## 1. Core Design Principles
 
 1. **Roofline-driven tile & stage sizing**:
-   - Start by classifying the target `(M, N, K)` shape with `tl-harness roofline` into compute-bound vs. memory-bound.
+   - Start by classifying the target `(M, N, K)` shape with `tilelang-harness roofline` into compute-bound vs. memory-bound.
    - Choose `(BM, BN, BK)` and `num_stages` jointly against on-chip memory capacity, wave quantization (`ceil(tiles / compute_units)`), and arithmetic intensity (`2*BM*BN / ((BM + BN) * bytes_per_elem)`). No single tile shape is optimal across all aspect ratios.
    - For small `M` or large `K` (skinny / tall-skinny GEMM), evaluate `Split-K` or `Stream-K` to saturate compute units instead of leaving cores idle.
 2. **Cache locality via CTA / tile swizzling**:

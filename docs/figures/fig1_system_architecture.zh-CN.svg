@@ -116,7 +116,7 @@
   <!-- Right column -->
   <rect x="690" y="198" width="290" height="68" rx="5" class="card-sage"/>
   <rect x="690" y="198" width="5" height="68" rx="2" class="bar-sage"/>
-  <text x="837" y="219" text-anchor="middle" class="node-title">纯 CPU 离线分析 CLI（tl-harness）</text>
+  <text x="837" y="219" text-anchor="middle" class="node-title">纯 CPU 离线分析 CLI（tilelang-harness）</text>
   <text x="837" y="237" text-anchor="middle" class="node-sub">roofline：理论上限 · MFU / BWU 定性</text>
   <text x="837" y="253" text-anchor="middle" class="node-sub">profile：大体积采集离线解析与源码归因</text>
 

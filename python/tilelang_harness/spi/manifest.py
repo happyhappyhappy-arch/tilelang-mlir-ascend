@@ -9,7 +9,7 @@ from typing import Any
 
 SCHEMA_VERSION = "tilelang-harness/target@1"
 VALID_STATUSES = frozenset({"active", "placeholder"})
-VALID_CAPABILITIES = frozenset({"measure", "profile", "roofline", "verify", "knowledge"})
+VALID_CAPABILITIES = frozenset({"runtime", "profile_parse", "roofline", "knowledge"})
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class TargetManifest:
     capabilities: tuple[str, ...] = ()
     hardware_catalog: str | None = None
     knowledge_dir: str | None = None
+    skills_dir: str | None = None
     description: str = ""
     root: Path | None = None
 
@@ -65,7 +66,7 @@ def validate_manifest(data: Mapping[str, Any], *, root: Path | None = None) -> T
         not isinstance(item, str) or item not in VALID_CAPABILITIES for item in capabilities
     ):
         raise ValueError("capabilities must be a sequence of valid capability names")
-    for key in ("hardware_catalog", "knowledge_dir"):
+    for key in ("hardware_catalog", "knowledge_dir", "skills_dir"):
         value = data.get(key)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError(f"{key} must be a non-empty path string or null")

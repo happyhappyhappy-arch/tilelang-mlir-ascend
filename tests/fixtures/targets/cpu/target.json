@@ -4,5 +4,5 @@
   "display_name": "CPU Reference Target",
   "status": "active",
   "adapter": "adapter.py:create_plugin",
-  "capabilities": ["measure", "profile", "roofline", "verify"]
+  "capabilities": ["runtime"]
 }

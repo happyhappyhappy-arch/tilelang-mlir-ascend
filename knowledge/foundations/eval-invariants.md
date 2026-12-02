@@ -10,10 +10,9 @@ status: active
 
 These invariants prevent false positives in numerical verification and false speedups in benchmarking across every hardware backend.
 
-## 1. Pre-Fill Outputs with `NaN` Sentinels
+## 1. Match the model's output initialization
 
-- **Failure mode prevented**: Out-of-bounds guards or broken tile indexing silently skip writing part of an output tensor while reused device memory happens to hold valid values from a previous run.
-- **Rule**: Fill every output buffer (main outputs, log-sum-exp stats, and every gradient tensor) with `NaN` (or a distinct sentinel for integer outputs) before running a correctness check, then verify **every element** is finite and within `(rtol, atol)`.
+Initialize accumulated and partially written outputs as the model does. For full overwrites, a sentinel can reveal skipped writes. Check every required output against the independent reference at the declared tolerances.
 
 ## 2. Independent High-Precision Reference
 

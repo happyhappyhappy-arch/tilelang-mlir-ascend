@@ -34,13 +34,12 @@ def discover_targets(
 
     if include_entry_points:
         for entry in importlib.metadata.entry_points(group="tilelang_harness.targets"):
-            provider = entry.load()
-            manifest = provider() if callable(provider) else provider
-            if isinstance(manifest, Path):
-                manifest = load_manifest(manifest)
-            if not isinstance(manifest, TargetManifest):
-                raise TypeError(f"entry point {entry.name!r} must provide a TargetManifest or Path")
-            targets.setdefault(manifest.name, manifest)
+            # Distribution file metadata is available without importing plugin code.
+            for record in getattr(entry.dist, "files", None) or ():
+                if record.parts[-2:] == (entry.name, "target.json"):
+                    manifest = load_manifest(entry.dist.locate_file(record))
+                    if manifest.name == entry.name:
+                        targets.setdefault(entry.name, manifest)
     return targets
 
 
@@ -61,7 +60,20 @@ def list_placeholder_targets(
 def load_target(
     name: str, targets_dir: Path | None = None, *, include_entry_points: bool = True
 ) -> TargetPlugin:
-    manifest = discover_targets(targets_dir, include_entry_points=include_entry_points)[name]
+    manifests = discover_targets(targets_dir, include_entry_points=include_entry_points)
+    manifest = manifests.get(name)
+    if manifest is None and include_entry_points:
+        # Legacy callable providers are loaded only on explicit selection.
+        for entry in importlib.metadata.entry_points(group="tilelang_harness.targets"):
+            if entry.name == name:
+                provider = entry.load()
+                value = provider() if callable(provider) else provider
+                manifest = load_manifest(value) if isinstance(value, Path) else value
+                if not isinstance(manifest, TargetManifest) or manifest.name != name:
+                    raise ValueError(f"invalid manifest for {name!r}")
+                break
+    if manifest is None:
+        raise KeyError(name)
     if manifest.status == "placeholder":
         raise ValueError(f"target {name!r} is a placeholder and has no runtime adapter")
     if not manifest.adapter:

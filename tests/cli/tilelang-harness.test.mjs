@@ -473,7 +473,7 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     assert.equal(manifest.schema, MANIFEST_SCHEMA_V2);
     assert.equal(manifest.host, 'antigravity');
     assert.equal(manifest.skills_dir, '.agents/skills');
-    assert.deepEqual(manifest.targets, ['cpu']);
+    assert.deepEqual(manifest.targets, []);
     assert.equal(manifest.with_autopilot, false);
   });
 
@@ -556,7 +556,8 @@ test('uninstall removes only managed files and Harness block, preserving user da
     assert.match(dryCli.stdout, /\.tilelang-harness\/ preserved\./);
     const dry = uninstallWorkspace({ workspace, host: HOSTS['claude-code'], dryRun: true });
     assert.equal(dry.status, 'dry_run');
-    assert.equal(dry.files_to_remove.length, CORE_SKILL_NAMES.length);
+    const manifest = JSON.parse(fs.readFileSync(path.join(workspace, '.claude/.harness/manifest.json')));
+    assert.deepEqual(dry.files_to_remove.slice().sort(), Object.keys(manifest.files).sort());
     assert.equal(dry.instruction_action, 'strip_block');
     assert.equal(fs.existsSync(path.join(workspace, '.claude/.harness/manifest.json')), true);
 
@@ -628,27 +629,53 @@ test('packed npm tarball initializes, doctors, and uninstalls in an isolated dir
     ]) assert.ok(paths.includes(`package/${required}`), required);
     assert.doesNotMatch(contents.stdout, /__pycache__|\.py[co]$/m);
 
-    const packedBin = path.join(unpackDir, 'package', 'bin', 'tilelang-harness.js');
-    assert.equal(fs.existsSync(packedBin), true);
+    const prefix = path.join(tmp, 'prefix');
+    const installation = spawnSync('npm', ['install', '--global', '--offline', '--no-audit', '--no-fund',
+      '--prefix', prefix, path.join(packDir, tgzName)], { cwd: workspace, encoding: 'utf8' });
+    assert.equal(installation.status, 0, installation.stderr);
+    const packedBin = process.platform === 'win32' ? path.join(prefix, 'tilelang-harness.cmd')
+      : path.join(prefix, 'bin', 'tilelang-harness');
+    const env = { ...process.env };
+    delete env.PYTHONPATH;
+    function offline(args, status = 0) {
+      const res = spawnSync(packedBin, args, { cwd: workspace, env, encoding: 'utf8', shell: process.platform === 'win32' });
+      assert.equal(res.status, status, res.stderr);
+      return JSON.parse(res.stdout);
+    }
+    assert.ok(offline(['kb', '--query', 'roofline']).result.items.length);
+    fs.writeFileSync(path.join(workspace, 'OpBasicInfo.csv'), 'name\nexample\n');
+    assert.equal(offline(['profile', '--target', 'ascend', '--path', 'OpBasicInfo.csv',
+      '--view', 'OpBasicInfo']).result.rows[0].name, 'example');
+    assert.ok(offline(['roofline', '--target', 'ascend', '--device', 'ascend950dt-32',
+      '--ops', '100', '--bytes-moved', '40', '--duration-ms', '1']).ok);
+    assert.equal(offline(['profile', '--target', 'ascend', '--path', 'missing'], 1).ok, false);
 
-    const packedTargets = JSON.parse(runBin(packedBin, ['targets', '--json'], workspace));
-    assert.ok(packedTargets.some((t) => t.name === 'cpu' && t.status === 'active'));
+    const packedTargets = offline(['targets', '--json']);
+    assert.ok(!packedTargets.some((t) => t.name === 'cpu'));
     assert.deepEqual(packedTargets.find((t) => t.name === 'ascend').skills, ASCEND_SKILLS);
     assert.ok(packedTargets.some((t) => t.name === 'cuda' && t.status === 'placeholder'));
 
-    runBin(packedBin, [
-      'init', '--workspace', workspace, '--host', 'claude-code', '--target', 'ascend', '--with-autopilot',
-    ], workspace);
+    offline([
+      'init', '--workspace', workspace, '--host', 'claude-code', '--target', 'ascend', '--with-autopilot', '--json',
+    ]);
     assert.deepEqual(
       fs.readdirSync(path.join(workspace, '.claude/skills')).sort(),
       [...ASCEND_SKILLS, 'tilelang-autopilot', 'tilelang-optimize', 'tilelang-distill'].sort(),
     );
 
-    const report = JSON.parse(runBin(packedBin, ['doctor', '--workspace', workspace, '--json'], workspace));
+    const native = path.join(workspace, '.claude/skills/tilelang-optimize');
+    const help = spawnSync('python3', [path.join(native, 'templates/bench_template.py'), '--help'], {
+      cwd: workspace, env: { ...env, PYTHONDONTWRITEBYTECODE: '1', PYTHONPATH: path.join(native, 'runtime/python') },
+      encoding: 'utf8',
+    });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /--freeze/);
+
+    const report = offline(['doctor', '--workspace', workspace, '--json']);
     assert.equal(report.ok, true);
     assert.equal(report.installations[0].host, 'claude-code');
 
-    runBin(packedBin, ['uninstall', '--workspace', workspace], workspace);
+    offline(['uninstall', '--workspace', workspace, '--json']);
     assert.equal(fs.existsSync(path.join(workspace, '.claude')), false);
   });
 });
@@ -859,7 +886,9 @@ test('interactive TTY bare wizard defaults to global scope and installs without 
     // Bare invocation `npx tilelang-harness`:
     // Step 1 (scope): Enter -> Global
     // Step 2 (hosts): down, down (Claude Code), Space (select alongside Codex), Enter
-    const runPromise = main([], { stdin, stdout, stderr, homeDir: fakeHome });
+    const prefix = path.join(fakeHome, 'npm-prefix');
+    const env = { ...process.env, npm_config_prefix: prefix };
+    const runPromise = main([], { stdin, stdout, stderr, homeDir: fakeHome, env });
     setImmediate(() => {
       stdin.write('\r'); // confirm Global scope
       setImmediate(() => {
@@ -871,6 +900,13 @@ test('interactive TTY bare wizard defaults to global scope and installs without 
     });
     const code = await runPromise;
     assert.equal(code, 0, stderrText);
+    const bin = process.platform === 'win32' ? path.join(prefix, 'tilelang-harness.cmd')
+      : path.join(prefix, 'bin/tilelang-harness');
+    const kb = spawnSync(bin, ['kb', '--query', 'roofline', '--no-history'], {
+      cwd: fakeHome, env: { ...env, PYTHONPATH: '' }, encoding: 'utf8', shell: process.platform === 'win32',
+    });
+    assert.equal(kb.status, 0, kb.stderr);
+    assert.ok(JSON.parse(kb.stdout).result.items.length);
     assert.match(stdoutText, /TileLang Harness/);
     assert.match(stdoutText, /Scope:.*Global/);
     assert.match(stdoutText, /Hosts:.*Codex, Claude Code/);
@@ -885,12 +921,12 @@ test('interactive TTY bare wizard defaults to global scope and installs without 
   });
 });
 
-test('default lean install (--target cpu) installs only Layer 1 skills with zero Ascend or Layer 2 files', async () => {
+test('default lean install installs only Layer 1 skills with zero Ascend or Layer 2 files', async () => {
   await withTempDir(async (tmp) => {
     const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--json']);
     assert.equal(res.code, 0, res.stderr);
     const parsed = JSON.parse(res.stdout);
-    assert.deepEqual(parsed.targets, ['cpu']);
+    assert.deepEqual(parsed.targets, []);
     assert.equal(parsed.with_autopilot, false);
 
     const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
@@ -904,17 +940,17 @@ test('default lean install (--target cpu) installs only Layer 1 skills with zero
     const report = JSON.parse(doc.stdout);
     assert.equal(report.ok, true);
     assert.equal(report.installations[0].upgrade_available, false);
-    assert.deepEqual(report.installations[0].targets, ['cpu']);
+    assert.deepEqual(report.installations[0].targets, []);
     assert.equal(report.installations[0].with_autopilot, false);
   });
 });
 
 test('--target ascend installs core + Ascend target skills without Layer 2 autopilot', async () => {
   await withTempDir(async (tmp) => {
-    const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--target', 'cpu,ascend', '--json']);
+    const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--target', 'ascend', '--json']);
     assert.equal(res.code, 0, res.stderr);
     const parsed = JSON.parse(res.stdout);
-    assert.deepEqual(parsed.targets, ['cpu', 'ascend']);
+    assert.deepEqual(parsed.targets, ['ascend']);
     assert.equal(parsed.with_autopilot, false);
 
     const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
@@ -930,12 +966,12 @@ test('--target ascend installs core + Ascend target skills without Layer 2 autop
   });
 });
 
-test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-free on default cpu target)', async () => {
+test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-free in a core-only install)', async () => {
   await withTempDir(async (tmp) => {
     const res = await runCliInProcess(['init', '--local', '--dir', tmp, '--with-autopilot', '--json']);
     assert.equal(res.code, 0, res.stderr);
     const parsed = JSON.parse(res.stdout);
-    assert.deepEqual(parsed.targets, ['cpu']);
+    assert.deepEqual(parsed.targets, []);
     assert.equal(parsed.with_autopilot, true);
 
     const installed = fs.readdirSync(path.join(tmp, '.agents/skills')).sort();
@@ -945,14 +981,14 @@ test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-f
 
     // Upgrade can cleanly opt into --target ascend and roll back cleanly.
     const planRes = await runCliInProcess([
-      'upgrade', '--plan', '--local', '--dir', tmp, '--target', 'cpu,ascend',
+      'upgrade', '--plan', '--local', '--dir', tmp, '--target', 'ascend',
     ]);
     assert.equal(planRes.code, 0, planRes.stderr);
     const plan = JSON.parse(planRes.stdout);
     assert.ok(plan.changes.some((c) => c.path.includes('ascend950-simulation/SKILL.md')));
 
     const applyRes = await runCliInProcess([
-      'upgrade', '--apply', plan.id, '--local', '--dir', tmp, '--target', 'cpu,ascend',
+      'upgrade', '--apply', plan.id, '--local', '--dir', tmp, '--target', 'ascend',
     ]);
     assert.equal(applyRes.code, 0, applyRes.stderr);
     assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend950-simulation/SKILL.md')), true);
@@ -961,6 +997,24 @@ test('--with-autopilot installs Layer 2 orchestration skills (and stays Ascend-f
     assert.equal(rbRes.code, 0, rbRes.stderr);
     assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/ascend950-simulation')), false);
   });
+});
+
+test('legacy cpu manifests migrate and rollback with their selected skills', () => {
+  for (const targets of [[], ['ascend']]) {
+    withTempDir((workspace) => {
+      const installed = installWorkspace({ workspace, targets, withAutopilot: true });
+      const original = JSON.parse(fs.readFileSync(installed.manifest_path));
+      original.targets = ['cpu', ...targets];
+      fs.writeFileSync(installed.manifest_path, JSON.stringify(original));
+      const { plan } = prepareUpgrade({ workspace });
+      applyUpgrade({ workspace, planId: plan.id });
+      const migrated = JSON.parse(fs.readFileSync(installed.manifest_path));
+      assert.deepEqual(migrated.targets, targets);
+      assert.equal(migrated.with_autopilot, true);
+      runTransaction({ workspace, transactionId: plan.id, rollback: true });
+      assert.deepEqual(JSON.parse(fs.readFileSync(installed.manifest_path)), original);
+    });
+  }
 });
 
 test('target packs discover skills by SKILL.md and retain ownership after a skill is retired', () => {
@@ -1021,7 +1075,7 @@ test('upgrading an older Ascend bundle replaces retired skills and rollback rest
 
 test('targets command lists active and placeholder targets, and placeholder init fails honestly', async () => {
   const discovered = discoverTargets();
-  assert.ok(discovered.some((t) => t.name === 'cpu' && t.status === 'active'));
+  assert.ok(!discovered.some((t) => t.name === 'cpu'));
   assert.ok(discovered.some((t) => t.name === 'ascend' && t.status === 'active'));
   assert.ok(discovered.some((t) => t.name === 'cuda' && t.status === 'placeholder'));
   assert.ok(discovered.some((t) => t.name === 'rocm' && t.status === 'placeholder'));
@@ -1033,7 +1087,7 @@ test('targets command lists active and placeholder targets, and placeholder init
 
   const humanRes = await runCliInProcess(['targets']);
   assert.equal(humanRes.code, 0, humanRes.stderr);
-  assert.match(humanRes.stdout, /cpu\s+\[active\]/);
+  assert.doesNotMatch(humanRes.stdout, /cpu\s+\[active\]/);
   assert.match(humanRes.stdout, /cuda\s+\[placeholder\]/);
   assert.match(humanRes.stdout, /rocm\s+\[placeholder\]/);
 
@@ -1058,12 +1112,15 @@ test('interactive TTY cancellation exits cleanly without writing files', async (
     stdout.isTTY = true;
     const stderr = { isTTY: true, write: () => {} };
 
-    const runPromise = main(['init', '--local', '--dir', tmp], { stdin, stdout, stderr });
+    const prefix = path.join(tmp, 'npm-prefix');
+    const runPromise = main(['setup', '--local', '--dir', tmp],
+      { stdin, stdout, stderr, env: { ...process.env, npm_config_prefix: prefix } });
     setImmediate(() => {
       stdin.write('q');
     });
     const code = await runPromise;
     assert.equal(code, 130);
+    assert.equal(fs.existsSync(prefix), false);
     assert.equal(fs.existsSync(path.join(tmp, '.agents')), false);
   });
 });
@@ -1073,4 +1130,51 @@ test('non-TTY bare invocation prints help and never hangs', async () => {
   assert.equal(res.code, 0);
   assert.match(res.stdout, /Usage:/);
   assert.match(res.stdout, /Launch interactive installer/);
+});
+
+test('uninstall prunes managed runtime bytecode and preserves unrelated files', () => {
+  for (const keepUserFile of [false, true]) {
+    withTempDir((workspace) => {
+      installWorkspace({ workspace });
+      const skill = path.join(workspace, '.agents/skills/tilelang-optimize');
+      const cache = path.join(skill, 'runtime/python/tilelang_harness/__pycache__');
+      fs.mkdirSync(cache, { recursive: true });
+      const generated = path.join(cache, '__init__.cpython-313.opt-1.pyc');
+      fs.writeFileSync(generated, 'cache');
+      const personal = path.join(cache, 'my_module.cpython-313.pyc');
+      if (keepUserFile) fs.writeFileSync(personal, 'user module');
+      const preview = uninstallWorkspace({ workspace, dryRun: true });
+      assert.ok(preview.files_to_remove.some(p => p.endsWith('__init__.cpython-313.opt-1.pyc')));
+      assert.ok(fs.existsSync(generated));
+      uninstallWorkspace({ workspace });
+      assert.ok(!fs.existsSync(generated));
+      assert.equal(fs.existsSync(skill), keepUserFile);
+      assert.equal(fs.existsSync(personal), keepUserFile);
+    });
+  }
+});
+
+test('doctor reports CLI and installed runtime version drift even with identical files', () => {
+  withTempDir((workspace) => {
+    installWorkspace({ workspace, packageInfo: { name: 'tilelang-harness', version: '0.0.1' } });
+    const report = doctorWorkspace({ workspace, packageInfo: { name: 'tilelang-harness', version: '0.2.0' } });
+    assert.ok(report.ok);
+    assert.match(report.installations[0].warnings.join('\n'), /CLI version 0\.2\.0, installed skills\/runtime version 0\.0\.1/);
+  });
+});
+
+test('setup reports remedies for an unwritable global prefix before installing skills', async () => {
+  const { installGlobalCli } = await import('../../src/install-cli.mjs');
+  withTempDir((tmp) => {
+    const fakeNpm = path.join(tmp, 'npm-cli.js');
+    fs.writeFileSync(fakeNpm, `
+      const fs = require('node:fs'), path = require('node:path');
+      const [command, ...args] = process.argv.slice(2);
+      if (command === 'root') console.log(__dirname);
+      else if (command === 'pack') fs.writeFileSync(path.join(args.at(-1), 'test.tgz'), '');
+      else { console.error('npm error code EACCES'); process.exit(1); }
+    `);
+    assert.throws(() => installGlobalCli({ ...process.env, npm_execpath: fakeNpm }),
+      /writable user prefix|npm config set prefix/);
+  });
 });

@@ -6,9 +6,9 @@ See also: [Architecture](architecture.md) · [Adding a Target](adding-a-target.m
 
 ## Backend Selection Precedence
 
-Every `tl-harness kb` CLI call and `tilelang_harness_kb` MCP call resolves its backend in this order:
+Every `tilelang-harness kb` CLI call resolves its backend in this order:
 
-1. Explicit flag / argument: `--kb-backend SPEC` (CLI) or `kb_backend` (MCP)
+1. Explicit flag / argument: `--kb-backend SPEC`
 2. Environment variable: `TILELANG_HARNESS_KB_BACKEND`
 3. Default: `local`
 
@@ -26,17 +26,17 @@ Every `tl-harness kb` CLI call and `tilelang_harness_kb` MCP call resolves its b
 
 ```bash
 # Search and read cards
-tl-harness kb --target cpu --query "roofline" --limit 10
-tl-harness kb --target cpu --read "core/foundations/eval-invariants.md"
+tilelang-harness kb --query "roofline" --limit 10
+tilelang-harness kb --read "core/foundations/eval-invariants.md"
 
 # Include extra local note directories during search/read
 TILELANG_HARNESS_KB_DIRS="/path/to/team-notes:/path/to/lab-kb" \
-  tl-harness kb --target cpu --query "tiling"
+  tilelang-harness kb --query "tiling"
 
 # Distill a verified pattern (inline JSON or @file.json)
-tl-harness kb --target cpu --distill \
+tilelang-harness kb --distill \
   '{"title":"Align tile to cache line","kind":"pattern","summary":"Eliminates split loads on non-aligned tails.","tags":["tiling","memory"]}'
-tl-harness kb --target cpu --distill @card.json
+tilelang-harness kb --distill @card.json
 ```
 
 **Distill entry fields**: `title` (required, non-empty string), `summary` (required, non-empty string), optional `kind` (`"pattern" | "falsified" | "playbook" | "note"`, default `"note"`), `body`, `tags`, `id`, and `output_dir`. The `local` backend returns `{"written": true, "id": "...", "path": "..."}`.
@@ -92,10 +92,10 @@ Activate your backend in any of three ways:
 ```bash
 # 1. Environment variable (module:factory or path/to/file.py:factory)
 export TILELANG_HARNESS_KB_BACKEND="my_rag:create_kb"
-tl-harness kb --target cpu --query "flash attention tiling"
+tilelang-harness kb --query "flash attention tiling"
 
-# 2. Per-call CLI flag (or MCP argument kb_backend)
-tl-harness kb --target cpu --kb-backend ./plugins/my_rag.py:create_kb --query "roofline"
+# 2. Per-call CLI flag
+tilelang-harness kb --kb-backend ./plugins/my_rag.py:create_kb --query "roofline"
 ```
 
 ```toml
@@ -113,7 +113,7 @@ If your agent already connects to a dedicated RAG, vector-search, or team-wiki M
 ```bash
 export TILELANG_HARNESS_KB_BACKEND=none
 # or per call:
-tl-harness kb --target cpu --kb-backend none --query "roofline"
+tilelang-harness kb --kb-backend none --query "roofline"
 ```
 
 When disabled (`none`):
@@ -122,18 +122,18 @@ When disabled (`none`):
 
 ---
 
-## CLI & MCP Reference
+## CLI Reference
 
-| CLI Flag (`tl-harness kb ...`) | MCP Argument (`tilelang_harness_kb`) | Notes |
-| --- | --- | --- |
-| `--target NAME` | `target` (required) | Active hardware target name |
-| `--query TEXT` | `query` | Filter/search query string |
-| `--read CARD_ID` | `read` | Fetch full content of one card (mutually exclusive with `distill`) |
-| `--distill JSON_OR_@FILE` | `distill` (JSON object) | Distill a new entry into the active backend (mutually exclusive with `read`) |
-| `--kb-backend SPEC` | `kb_backend` | `local`, `none`, `pkg.mod:factory`, `path/to/plugin.py:factory`, or entry-point name |
-| `--limit N` | `limit` (integer) | Maximum search results returned (default `20`) |
-| `--project SLUG` | `project` | Runtime project namespace under `.tilelang-harness/<project>/` (env `TILELANG_HARNESS_PROJECT`, default `_adhoc`) |
-| `--run SLUG` | `run` | Per-run directory under `.tilelang-harness/<project>/runs/<run-id>/` (env `TILELANG_HARNESS_RUN`, default per-process ID) |
+| CLI Flag (`tilelang-harness kb ...`) | Notes |
+| --- | --- |
+| `--target NAME` | Optional active target. Omit to query shared knowledge. |
+| `--query TEXT` | Filter/search query string |
+| `--read CARD_ID` | Fetch full content of one card (mutually exclusive with `distill`) |
+| `--distill JSON_OR_@FILE` | Distill a new entry into the active backend (mutually exclusive with `read`) |
+| `--kb-backend SPEC` | `local`, `none`, `pkg.mod:factory`, `path/to/plugin.py:factory`, or entry-point name |
+| `--limit N` | Maximum search results returned (default `20`) |
+| `--project SLUG` | Runtime project namespace under `.tilelang-harness/<project>/` (env `TILELANG_HARNESS_PROJECT`, default `_adhoc`) |
+| `--run SLUG` | Per-run directory under `.tilelang-harness/<project>/runs/<run-id>/` (env `TILELANG_HARNESS_RUN`, default per-process ID) |
 
 **Canonical result envelopes**:
 - Retrieval: `{"backend": "<name>", "paths": ["<id>", ...], "items": [{"id", "source", "title"}, ...], "content": "<text>" | null}`

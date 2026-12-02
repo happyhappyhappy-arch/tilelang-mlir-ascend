@@ -12,7 +12,7 @@ Avoid two common traps: micro-tuning a kernel that is structurally far below the
 
 ## 1. Establish the Ceiling Before Editing
 
-Before touching kernel code, run `tl-harness roofline` to establish absolute position:
+Before touching kernel code, run `tilelang-harness roofline` to establish absolute position:
 
 1. **Quantify effective work**: Count useful arithmetic ops (excluding masked/skipped tiles) and minimum theoretical off-chip bytes moved (`read + write`) to compute achieved MFU (compute utilization) and BWU (memory bandwidth utilization).
 2. **Locate the true ceiling**: Compare against both the hardware roofline (`compute` vs. `memory` bound) and the strongest available vendor or framework reference for the same shape and dtype.
@@ -36,5 +36,5 @@ Document any intentional deviation and its expected performance trade-off rather
 Progress from cheapest to most expensive verification:
 
 1. **Analytical & CPU modeling (seconds)**: Check arithmetic intensity, theoretical off-chip traffic, atomic write contention, and tile wave quantization. Eliminate directions that worsen theoretical traffic or contention before touching hardware.
-2. **Targeted micro-benchmarking & profiling (minutes)**: Run `tl-harness verify`, then paired `tl-harness eval` + `tl-harness profile` on representative small and full shapes to inspect dominant stalls, memory throughput, and instruction mix.
+2. **Targeted micro-benchmarking & profiling (minutes)**: Run the native bench for accuracy and paired timing, then use `tilelang-harness profile` on a separate capture on representative small and full shapes to inspect dominant stalls, memory throughput, and instruction mix.
 3. **Full-matrix confirmation**: Verify across the complete shape/dtype matrix, non-aligned tails, and clean un-instrumented builds (never report instrumented profile timings as final latency).

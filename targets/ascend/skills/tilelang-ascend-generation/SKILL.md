@@ -44,4 +44,4 @@ analysis 将适用的方法落实到阶段/VF/存储方案；develop 按该方�
 无需新增独立的 Skill 证明文件。
 
 优化收益使用任务约定的 kernel 耗时比较。需要 MFU、BWU 或条件性 Roofline 时使用
-`tl-harness roofline --target ascend`；Cube/Vector 使用统一公式和各自匹配的计算峰值，带宽按资源边界计量。
+`tilelang-harness roofline --target ascend`；Cube/Vector 使用统一公式和各自匹配的计算峰值，带宽按资源边界计量。

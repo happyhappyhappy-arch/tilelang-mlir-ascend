@@ -25,26 +25,27 @@ Use schema `tilelang-harness/target@1` (unknown or duplicate keys are rejected):
   "display_name": "Readable Target Name",
   "status": "active",
   "adapter": "adapter.py:create_plugin",
-  "capabilities": ["measure", "profile", "roofline", "verify", "knowledge"],
+  "capabilities": ["runtime", "profile_parse", "roofline", "knowledge"],
   "hardware_catalog": "hardware",
   "knowledge_dir": "knowledge",
   "description": "Concise one-line description of this backend"
 }
 ```
 
-- List only the capabilities your adapter actually implements (subset of `measure`, `profile`, `roofline`, `verify`, `knowledge`).
+- List only the capabilities your adapter actually implements (subset of `runtime`, `profile_parse`, `roofline`, `knowledge`).
 - Keep `"status": "placeholder"` and `"adapter": null` while a target is still a stub—never claim `"active"` with fake parsers or unverified hardware peak numbers.
 
 ## 3. Implement the SPI in `targets/<slug>/adapter.py`
 
 Implement `create_plugin(manifest: TargetManifest)` returning a `TargetPlugin` matching `python/tilelang_harness/spi/protocols.py`:
 
-| Protocol | Required Methods | Notes |
+| Plugin field | SPI | Operations |
 | --- | --- | --- |
-| `MeasurementBackend` | `measure(fn, *, warmup=3, repeats=10, **options)`, `synchronize()` | Return canonical timing payload (`backend`, `unit`, `warmup`, `repeats`, `samples_ms`, `median_ms`, `mean_ms`, `min_ms`, `max_ms`). |
-| `TargetVerifier` | `check_environment()`, `verify_output(actual, expected, *, rtol=1e-3, atol=1e-3)` | Return `{"ok", "max_abs_err", "max_rel_err", "checked_elements", "rtol", "atol", "reason"}`. |
-| `ProfileBackend` *(optional)* | `profile(fn, *, output_dir=None, **options)`, `parse_trace(path)` | Set `plugin.profiler = None` if unsupported. |
-| `HardwareCatalog` *(optional)* | `list_devices()`, `get_device(device)`, `compute_roofline(*, device, ops, bytes_moved, duration_ms, dtype="fp32", engine="default")` | Return canonical roofline keys (`device`, `dtype`, `engine`, `arithmetic_intensity`, `achieved_gflops`, `achieved_gbps`, `mfu_percent`, `bwu_percent`, `bottleneck`, `nominal`). Set `plugin.hardware = None` if unsupported. |
+| `runtime` | `DeviceRuntimeHooks` | Environment, synchronization, cache flush, clock readout, one callable timed in ms, separate capture, fallback evidence |
+| `parser` | `ProfileParser` | `list_views(path)` and `parse(path, *, view, limit, offset)` |
+| `hardware` | `HardwareCatalog` | Device lookup and roofline calculation |
+
+Set unsupported roles to `None`. Keep SDK imports inside runtime methods. A third-party distribution can expose a named `tilelang_harness.targets` entry point and include `<slug>/target.json` as package data for discovery.
 
 **Important portability rules:**
 - **Do NOT import vendor SDKs at module import time** (e.g., lazy-import `torch`, `cuda`, `triton`, `torch_npu` inside methods). `spi.load_target("<slug>")` and `check_environment()` must work cleanly on CPU-only CI machines.
@@ -54,7 +55,7 @@ Implement `create_plugin(manifest: TargetManifest)` returning a `TargetPlugin` m
 ## 4. Optional Hardware Tables, Knowledge, Skills & Examples
 
 - **`targets/<slug>/hardware/`**: Verified device specs and peak throughput/bandwidth tables (cite official specs or measured ceilings—never guess).
-- **`targets/<slug>/knowledge/`**: Target-specific pattern cards (`patterns/*.md`) and falsified directions (`patterns/falsified/*.md`) following `knowledge/templates/`. `tl-harness kb --target <slug>` automatically merges `knowledge/` with your target's `knowledge_dir`.
+- **`targets/<slug>/knowledge/`**: Target-specific pattern cards (`patterns/*.md`) and falsified directions (`patterns/falsified/*.md`) following `knowledge/templates/`. `tilelang-harness kb --target <slug>` automatically merges `knowledge/` with your target's `knowledge_dir`.
 - **`targets/<slug>/skills/`**: Optional hardware-specific agent skills automatically installed when users run `npx github:tile-ai/tilelang-harness init --target <slug>`.
 - **`targets/<slug>/examples/`**: Optional target-specific kernel examples and reference benchmarks.
 

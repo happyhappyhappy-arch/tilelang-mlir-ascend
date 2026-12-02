@@ -9,7 +9,7 @@ Distill durable, reusable engineering knowledge after a verified optimization se
 
 ## Pluggable Distillation Backends
 
-Distill via `tl-harness kb --target <target> --distill <json-or-@file>` (or MCP `tilelang_harness_kb` with `distill`). Backend selection follows `--kb-backend` → `TILELANG_HARNESS_KB_BACKEND` → `local` (see `docs/custom-kb.md`):
+Distill via `tilelang-harness kb --target <target> --distill <json-or-@file>`. Backend selection follows `--kb-backend` → `TILELANG_HARNESS_KB_BACKEND` → `local` (see `docs/custom-kb.md`):
 
 - **`local` (default)**: Writes YAML-frontmatter Markdown cards to `output_dir` / `TILELANG_HARNESS_KB_DISTILL_DIR` / `./.tilelang-harness/<project>/kb-distilled/<target or core>/` (`--project` / `TILELANG_HARNESS_PROJECT`, default `_adhoc`) without mutating repo-tracked `knowledge/`. When upstreaming cards into the repository, use `knowledge/templates/` (`pattern-card.md`, `falsified-card.md`, `family-playbook.md`) under `knowledge/` (target-agnostic) or `targets/<target>/knowledge/` (hardware-specific).
 - **Custom backend (`pkg.mod:factory` or `path/to/plugin.py:factory`)**: Calls `KnowledgeBackend.distill(entry, target=...)` to ingest directly into your RAG, vector DB, or team wiki.
@@ -25,9 +25,9 @@ Pass a JSON object with required `title` and `summary`, plus optional `kind` (`p
 
 ## Verification
 
-1. Confirm the distilled card is retrievable through your active backend (when not `none`):
+1. For local drafts, set `TILELANG_HARNESS_KB_DIRS` to the directory containing the returned file and use its `extra/0/` card ID. Confirm retrieval through the active backend:
    ```bash
-   tl-harness kb --target <target> --query "<keyword>"
-   tl-harness kb --target <target> --read "<card_id>"
+   tilelang-harness kb --target <target> --query "<keyword>"
+   tilelang-harness kb --target <target> --read "<card_id>"
    ```
 2. If upstreaming cards into repo-tracked `knowledge/` or `targets/<target>/knowledge/`, update `INDEX.md` (if present) and run `python3 -m pytest -q` before committing.

@@ -9,7 +9,6 @@ import pytest
 from tilelang_harness.cli import main
 from tilelang_harness.core import run_kb
 from tilelang_harness.kb import KnowledgeBackend, LocalMarkdownKB, default_knowledge_dir, resolve_kb_backend
-from tilelang_harness.mcp import handle_request
 
 
 ENTRY = {"title": 'Try: "layout"', "summary": "Measure the memory layout.", "body": "Two passes."}
@@ -212,7 +211,7 @@ def test_entry_points_and_factory_signatures(tmp_path, monkeypatch):
 
 def test_operation_backend_modes(tmp_path):
     def kb(**kwargs):
-        return run_kb("cpu", history=None, **kwargs)
+        return run_kb(None, history=None, **kwargs)
 
     assert kb(kb_backend="none")["result"] == DISABLED
     for args in (dict(read="core/X.md"), dict(distill=ENTRY)):
@@ -220,13 +219,13 @@ def test_operation_backend_modes(tmp_path):
     assert kb(distill=[], read="x")["error"] == "distill and read are mutually exclusive"
     assert kb(distill=[])["error"] == "distill must be an object"
     entry = dict(ENTRY, output_dir=tmp_path / "out")
-    report = run_kb("cpu", distill=entry, history=tmp_path / "history")
+    report = run_kb(None, distill=entry, history=tmp_path / "history")
     assert report["result"]["distilled"]["written"]
     assert json.loads((tmp_path / "history").read_text())["arguments"]["distill"]["output_dir"] == str(tmp_path / "out")
 
 
 def test_cli_distill_and_retrieve(tmp_path, monkeypatch, capsys):
-    args = ["kb", "--target", "cpu", "--project", "demo", "--run", "trial"]
+    args = ["kb", "--project", "demo", "--run", "trial"]
 
     def cli(*flags, status=0):
         assert main([*args, *flags]) == status
@@ -239,7 +238,7 @@ def test_cli_distill_and_retrieve(tmp_path, monkeypatch, capsys):
     for raw in (json.dumps(ENTRY), "@" + str(path)):
         report = cli("--distill", raw, "--kb-backend", "local")["result"]
         assert report["backend"] == "local" and report["distilled"]["written"]
-    dest = tmp_path / ".tilelang-harness/demo/kb-distilled/cpu"
+    dest = tmp_path / ".tilelang-harness/demo/kb-distilled/core"
     assert Path(report["distilled"]["path"]).parent == dest
     monkeypatch.setenv("TILELANG_HARNESS_KB_DIRS", str(dest))
     card_id = "extra/0/" + report["distilled"]["id"]
@@ -251,24 +250,5 @@ def test_cli_distill_and_retrieve(tmp_path, monkeypatch, capsys):
     assert len(history.read_text().splitlines()) == 5
     for raw in ("@missing", "{", "[]"):
         error = cli("--distill", raw, status=1)
-        assert error == dict(operation="kb", target="cpu", ok=False, result=None, error=error["error"])
+        assert error == dict(operation="kb", target=None, ok=False, result=None, error=error["error"])
         assert error["error"] and "history" not in error["error"]
-
-
-def test_mcp_distill_and_retrieve(tmp_path, monkeypatch):
-    def call(**kwargs):
-        args = dict(target="cpu", project="demo", run="mcp", **kwargs)
-        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": "tilelang_harness_kb", "arguments": args}}
-        return handle_request(message)["result"]["structuredContent"]
-
-    result = call(kb_backend="local", distill=ENTRY)["result"]["distilled"]
-    assert result["written"]
-    monkeypatch.setenv("TILELANG_HARNESS_KB_DIRS", str(Path(result["path"]).parent))
-    cards = call(query="extra/0", limit=1)["result"]
-    assert cards["paths"] == ["extra/0/" + result["id"]]
-    assert cards["items"][0]["title"] == ENTRY["title"]
-    assert call(kb_backend="none")["result"] == DISABLED
-    assert not call(limit=-1)["ok"]
-    history = tmp_path / ".tilelang-harness/demo/runs/mcp/history.jsonl"
-    assert len(history.read_text().splitlines()) == 4

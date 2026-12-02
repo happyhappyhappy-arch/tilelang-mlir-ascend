@@ -4,8 +4,6 @@ import { fileURLToPath } from 'node:url';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export const DEFAULT_TARGET = 'cpu';
-
 export const CORE_SKILL_NAMES = Object.freeze([
   'tilelang-optimize',
   'tilelang-distill',
@@ -43,7 +41,12 @@ function discoverPacks(packageRoot) {
         continue;
       }
       const name = raw.name.trim().toLowerCase();
-      const skillsDir = path.join(targetsDir, entry.name, 'skills');
+      const relativeSkills = raw.skills_dir ?? 'skills';
+      if (typeof relativeSkills !== 'string' || !relativeSkills || path.isAbsolute(relativeSkills)
+          || relativeSkills.split(/[\\/]/).includes('..')) {
+        throw new Error(`invalid skills_dir in ${manifestPath}`);
+      }
+      const skillsDir = path.join(targetsDir, entry.name, relativeSkills);
       const status = raw.status === 'active' ? 'active' : 'placeholder';
       byName.set(name, {
         name,
@@ -59,24 +62,10 @@ function discoverPacks(packageRoot) {
     }
   }
 
-  // Ensure cpu reference target is always known even in minimal fixture layouts.
-  if (!byName.has('cpu')) {
-    byName.set('cpu', {
-      name: 'cpu',
-      display_name: 'CPU Reference Target',
-      status: 'active',
-      capabilities: ['measure', 'profile', 'roofline', 'verify'],
-      description: 'Reference CPU target with zero vendor dependencies',
-      skills: [],
-    });
-  }
-
   return [...byName.values()].sort((a, b) => {
     if (a.status !== b.status) {
       return a.status === 'active' ? -1 : 1;
     }
-    if (a.name === 'cpu' && b.name !== 'cpu') return -1;
-    if (b.name === 'cpu' && a.name !== 'cpu') return 1;
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
   });
 }
@@ -110,7 +99,7 @@ function selectTargets(values, discovered) {
       if (trimmed) tokens.push(trimmed);
     }
   }
-  const requested = tokens.length === 0 ? [DEFAULT_TARGET] : [...new Set(tokens)];
+  const requested = [...new Set(tokens)];
 
   for (const name of requested) {
     const info = byName.get(name);
@@ -135,7 +124,7 @@ function selectTargets(values, discovered) {
 }
 
 export function resolveSkillNames({
-  targets = [DEFAULT_TARGET],
+  targets = [],
   withAutopilot = false,
   packageRoot = PACKAGE_ROOT,
   assetsRoot = path.join(packageRoot, 'assets'),
@@ -165,9 +154,9 @@ export function resolveSkillNames({
 }
 
 export function inferSelectionFromManifest(manifestData) {
-  if (manifestData && Array.isArray(manifestData.targets) && manifestData.targets.length > 0) {
+  if (manifestData && Array.isArray(manifestData.targets)) {
     return {
-      targets: manifestData.targets,
+      targets: manifestData.targets.filter((name) => name !== 'cpu'),
       withAutopilot: Boolean(manifestData.with_autopilot),
     };
   }
@@ -177,7 +166,7 @@ export function inferSelectionFromManifest(manifestData) {
     (p) => p.includes('/ascend') || p.includes('/tilelang-ascend-'),
   );
   return {
-    targets: hasAscend ? ['ascend'] : [DEFAULT_TARGET],
+    targets: hasAscend ? ['ascend'] : [],
     withAutopilot: hasAutopilot,
   };
 }

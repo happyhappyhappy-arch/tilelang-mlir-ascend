@@ -11,7 +11,7 @@ description: 在 Ascend950 实卡上完成流水线到源码的直接归因：�
 
 - **采集归属**：在已绑定的设备环境中按需采集，记录候选、case、构建版本、采集命令和原始产物。
 - **消费归属**：使用 `tilelang-optimize` 离线分析本 Skill 产出的原始 `trace.json`、`stamp_map.json`、保存的 `.asc` 及解析报告；离线脚本仅依赖 Python 3 标准库，无需 NPU 硬件。
-- **与仿真/Roofline 分工**：开局先用 `tl-harness roofline --target ascend` 定天花板；单核早期微架构实验可用 [ascend950-simulation](../ascend950-simulation/SKILL.md)；当需要真实 L2/HBM/FIXP 竞争下的精确阶段耗时与 `.asc` 阻塞源码行时，直接启用本 Skill 的实卡归因。
+- **与仿真/Roofline 分工**：开局先用 `tilelang-harness roofline --target ascend` 定天花板；单核早期微架构实验可用 [ascend950-simulation](../ascend950-simulation/SKILL.md)；当需要真实 L2/HBM/FIXP 竞争下的精确阶段耗时与 `.asc` 阻塞源码行时，直接启用本 Skill 的实卡归因。
 - **评测隔离红线**：带 `-g` 调试符号或带 `mark_stamp` 插桩的构建属于**纯诊断构建（diagnostic-only）**，必须记录独立构建身份；**严禁**将诊断构建的耗时替代干净无插桩候选的正式性能验收数据或标杆分母。
 
 ## 三种实卡归因模式选型
@@ -117,3 +117,8 @@ python3 .agents/skills/ascend950-device-profiling/scripts/parse_instr_timeline.p
   - 若 `parse_mark_stamp.py` 报告未配对起止标、缺失 tag 或 `MTE*` 隐式屏障告警，先修正打标再下结论；
   - 若 `parse_instr_timeline.py` 报告某 `(core, pipe)` 触发 1024 截断，结论须限定在已观测时间窗口内，不得外推为整 kernel 占比。
 - 将观测到的最长子阶段或 Top-WAIT `.asc` 行映射回 TileLang 源码，形成可证伪的下一轮优化假设交给 `tilelang-optimize` 验证，并用干净无插桩同批 AB/BA 配对实测裁决收益。
+
+
+### 设备 L2 刷缓
+
+默认按设备或对应 SKU 给出的 L2 字节数分配两倍大小的刷缓缓冲区。已知设备容量时，可通过 `TILELANG_HARNESS_FLUSH_BYTES` 显式指定足以覆盖 L2 的缓冲区字节数。未知容量使用 128 MiB 作诊断性刷缓。容量未确认或缓冲区分配失败时，基线与候选耗时可用于定位；正式比较需要使用已确认的刷缓配置重新冻结。
