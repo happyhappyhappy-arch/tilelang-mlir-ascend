@@ -197,3 +197,146 @@ def test_baseline_can_require_device_only(suite):
     with pytest.raises(ValueError, match="baseline fallback"):
         freeze()
     assert not (root / "baseline.json").exists()
+
+
+def test_freeform_groups_and_group_best_tracking(suite):
+    root, _, freeze, run, common = suite
+    # Three arbitrary free-form group names (not limited to prefill/decode).
+    spec = {
+        "pairs": 1, "warmup": 0,
+        "cases": {
+            "small": {"weight": 1, "group": "skinny_path"},
+            "large": {"weight": 3, "group": "chunk_wide"},
+            "tail": {"weight": 1, "group": "odd_tail_regime"},
+        },
+    }
+    (root / "spec.json").write_text(json.dumps(spec))
+    extra_case = common["cases"]["small"]
+    all_cases = {**common["cases"], "tail": Case(extra_case.check, lambda fn: (lambda: fn("tail", None)))}
+
+    def ref(key, meta):
+        return meta[0] if meta else {"small": 10.0, "large": 10.0, "tail": 10.0}[key]
+
+    def cand_r1(key, meta):
+        return meta[0] if meta else {"small": 6.0, "large": 4.0, "tail": 5.0}[key]
+
+    def cand_r2(key, meta):
+        # Beats R1 on skinny_path, regresses on chunk_wide so overall weighted_ms is worse than R1.
+        return meta[0] if meta else {"small": 2.0, "large": 9.0, "tail": 6.0}[key]
+
+    Path("r1.py").write_text("# r1")
+    Path("r2.py").write_text("# r2")
+    frozen = freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
+                             baseline=ref, cases=all_cases, frozen_files=["exam.py"])
+    assert frozen["clocks_verified"] is False
+    assert not (root / "group_best.json").exists()
+
+    r1 = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
+                   candidate=cand_r1, candidate_files=["r1.py"], cases=all_cases, run="r1")
+    assert r1["promoted"] is True
+    assert set(r1["promoted_groups"]) == {"skinny_path", "chunk_wide", "odd_tail_regime"}
+    assert r1["clocks_verified"] is False
+
+    r2 = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
+                   candidate=cand_r2, candidate_files=["r2.py"], cases=all_cases, run="r2")
+    assert r2["promoted"] is False
+    assert r2["promoted_groups"] == ["skinny_path"]
+    best = json.loads((root / "best.json").read_text())
+    group_best = json.loads((root / "group_best.json").read_text())
+    assert best["run"] == "r1"
+    assert group_best["groups"]["skinny_path"]["run"] == "r2"
+    assert group_best["groups"]["chunk_wide"]["run"] == "r1"
+    assert group_best["groups"]["odd_tail_regime"]["run"] == "r1"
+
+    # Subset run covering all cases of one group updates group_best without promoting overall best.
+    Path("r3.py").write_text("# r3")
+    def cand_r3(key, meta):
+        return meta[0] if meta else 1.0
+    r3 = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
+                   candidate=cand_r3, candidate_files=["r3.py"],
+                   cases={"tail": all_cases["tail"]}, run="r3")
+    assert r3["official_comparison"] is False and r3["promoted"] is False
+    assert r3["promoted_groups"] == ["odd_tail_regime"]
+    group_best = json.loads((root / "group_best.json").read_text())
+    assert group_best["groups"]["odd_tail_regime"]["run"] == "r3"
+
+    # Re-freezing clears stale group_best.json.
+    freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
+                    baseline=ref, cases=all_cases, frozen_files=["exam.py"])
+    assert not (root / "group_best.json").exists()
+
+    # Blank or non-string group names are rejected.
+    for bad_group in ("", "   ", 123):
+        bad_spec = {"pairs": 1, "warmup": 0, "cases": {"small": {"weight": 1, "group": bad_group}}}
+        (root / "spec.json").write_text(json.dumps(bad_spec))
+        with pytest.raises(ValueError, match="invalid group"):
+            freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
+                            baseline=ref, cases={"small": all_cases["small"]}, frozen_files=["exam.py"])
+
+
+def test_explicit_promotion_metric_and_clock_and_failure_dir(suite):
+    root, _, freeze, run, common = suite
+    # Event time favors ref (candidate slower), device_kernel time favors candidate (2x faster).
+    def ref(key, meta):
+        return meta[0] if meta else {"event": 10.0, "device_kernel": 10.0}
+
+    def cand(key, meta):
+        return meta[0] if meta else {"event": 15.0, "device_kernel": 4.0}
+
+    common["runtime"].time_callable = lambda fn: fn()["event"]
+    common["runtime"].time_device_kernel = lambda fn: fn()["device_kernel"]
+    common["runtime"].read_clocks_mhz = lambda: 1650.0
+
+    spec_path = root / "spec.json"
+    spec = json.loads(spec_path.read_text())
+    spec["promotion_metric"] = "device_kernel"
+    spec_path.write_text(json.dumps(spec))
+
+    frozen = freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
+                             baseline=ref, cases=common["cases"], frozen_files=["exam.py"])
+    assert frozen["promotion_metric"] == "device_kernel" and frozen["clocks_verified"] is True
+
+    res = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
+                    candidate=cand, candidate_files=["kernel.py"], cases=common["cases"], run="dk")
+    assert res["promoted"] is True and res["promotion_metric"] == "device_kernel"
+    assert res["clocks_verified"] is True
+    assert json.loads((root / "best.json").read_text())["promotion_metric"] == "device_kernel"
+
+    # Switching promotion_metric without refreezing marks comparison ineligible.
+    spec["promotion_metric"] = "event"
+    spec_path.write_text(json.dumps(spec))
+    with pytest.warns(UserWarning):
+        mismatch = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
+                             candidate=cand, candidate_files=["kernel.py"], cases=common["cases"], run="ev")
+    assert "metric_mismatch" in mismatch["ineligible_reasons"] and not mismatch["promoted"]
+
+    # Runtime without device_kernel hook fails clearly.
+    spec["promotion_metric"] = "device_kernel"
+    spec_path.write_text(json.dumps(spec))
+    delattr(common["runtime"], "time_device_kernel")
+    with pytest.raises(ValueError, match="does not support device_kernel"):
+        freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
+                        baseline=ref, cases=common["cases"], frozen_files=["exam.py"])
+
+    # Fallback failure receives failure_dir and preserves trace path in history.
+    spec["promotion_metric"] = "event"
+    spec_path.write_text(json.dumps(spec))
+    freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
+                    baseline=ref, cases=common["cases"], frozen_files=["exam.py"])
+    saved = []
+
+    def fail_with_dir(fn, *, failure_dir=None):
+        assert failure_dir is not None
+        failure_dir.mkdir(parents=True, exist_ok=True)
+        trace = failure_dir / "trace.json"
+        trace.write_text("{}")
+        saved.append(trace)
+        return {"ok": False, "reason": "missing device kernel events", "trace": str(trace)}
+
+    common["runtime"].check_fallback = fail_with_dir
+    with pytest.raises(ValueError, match="missing device kernel events"):
+        run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
+                  candidate=cand, candidate_files=["kernel.py"], cases=common["cases"], run="fb")
+    assert saved and saved[0].is_file()
+    last = json.loads((root / "runs/fb/history.jsonl").read_text().splitlines()[-1])["response"]
+    assert last["cases"]["small"]["fallback"]["trace"] == str(saved[0])

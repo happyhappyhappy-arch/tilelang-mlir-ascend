@@ -10,6 +10,7 @@ Query this index and any active target's knowledge pack together via `tilelang-h
 | --- | --- | --- |
 | [foundations/eval-invariants.md](foundations/eval-invariants.md) | `all` | Always — non-negotiable accuracy, sentinel, cache-invalidation, and timing invariants |
 | [foundations/roofline-workflow.md](foundations/roofline-workflow.md) | `all` | Before editing — compute vs. memory ceiling framing and falsification-first iteration |
+| [foundations/shape-regimes.md](foundations/shape-regimes.md) | `all` | Before freezing `spec.json` — splitting shape regimes, project vs. group organization, and timing metric choice |
 | [foundations/tiling-and-memory.md](foundations/tiling-and-memory.md) | `all` | When choosing schedules, loop order, multi-buffering, and on-chip memory budgets |
 
 ## Operator Families

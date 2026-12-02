@@ -15,6 +15,7 @@ import tempfile
 import time
 import zlib
 from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,144 @@ from tilelang_harness.spi import TargetManifest
 
 _STAMP = re.compile(r"(Region|MarkStamp)(\d+)")
 _PIPES = {"SCALAR", "CUBE", "VECTOR", "FIXP", "MTE1", "MTE2", "MTE3"}
+_COMPUTE_ENGINES = {
+    "kernel", "ai_core", "ai_vector", "ai_vector_core", "aicore", "aivectorcore",
+    "cube", "vector", "mix_aic", "mix_aiv", "mix_aic_core", "mix_aiv_core",
+    "kernel_aicore", "kernel_aivec", "kernel_aic", "kernel_aiv",
+    "kernel_mix_aic", "kernel_mix_aiv",
+}
+
+
+def _norm_token(value):
+    return re.sub(r"[\s\-]+", "_", str(value or "").strip().lower())
+
+
+def _is_compute_token(value):
+    token = _norm_token(value)
+    if not token or "aicpu" in token or "ai_cpu" in token:
+        return False
+    return token in _COMPUTE_ENGINES
+
+
+def _decimal_nonneg(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return dec
+
+
+def _merge_intervals(spans):
+    end = None
+    total = Decimal(0)
+    for start, stop in sorted(spans):
+        if end is None or start >= end:
+            total += stop - start
+            end = stop
+        elif stop > end:
+            total += stop - end
+            end = stop
+    return float(total)
+
+
+def _classify_hardware_trace(raw):
+    records = raw.get("traceEvents") if isinstance(raw, dict) else raw
+    if not isinstance(records, list):
+        raise ValueError("expected a Chrome trace event list")
+    processes = {}
+    lanes = {}
+    clocks = []
+    complete = []
+    for event in records:
+        if not isinstance(event, dict):
+            continue
+        ph = event.get("ph")
+        if ph == "M":
+            meta_name = event.get("name")
+            label = str((event.get("args") or {}).get("name", ""))
+            if meta_name == "process_name":
+                processes[event.get("pid")] = label
+            elif meta_name == "thread_name":
+                lanes[(event.get("pid"), event.get("tid"))] = label
+        elif ph == "C":
+            args = event.get("args") or {}
+            mhz = args.get("MHz")
+            if isinstance(mhz, (int, float)) and not isinstance(mhz, bool) and math.isfinite(mhz) and mhz > 0:
+                clocks.append(float(mhz))
+        elif ph == "X":
+            complete.append(event)
+
+    recognized_tasks = Counter()
+    unrecognized_tasks = Counter()
+    hardware_events = []
+    spans = []
+    by_kernel = defaultdict(list)
+    active_lanes = []
+    for event in complete:
+        pid, tid = event.get("pid"), event.get("tid")
+        proc_name = processes.get(pid, "")
+        lane = lanes.get((pid, tid), "")
+        active_lanes.append(lane)
+        args = event.get("args") if isinstance(event.get("args"), dict) else {}
+        category = str(event.get("cat", "") or "")
+        task_type = str(args.get("Task Type") or args.get("task_type") or "")
+        name = str(event.get("name", ""))
+
+        proc_norm = _norm_token(proc_name)
+        cat_norm = _norm_token(category)
+        on_hw_process = proc_norm == "ascend_hardware" or cat_norm == "ascend_hardware"
+        is_compute = _is_compute_token(category) or (
+            (on_hw_process or bool(task_type))
+            and any(_is_compute_token(t) for t in (task_type, lane, tid))
+        )
+        if is_compute:
+            label = task_type or category or lane or "kernel"
+            ts_dec = _decimal_nonneg(event.get("ts"))
+            dur_dec = _decimal_nonneg(event.get("dur")) or Decimal(0)
+            dur = float(dur_dec)
+            recognized_tasks[label] += 1
+            hardware_events.append({
+                "name": name, "task_type": label, "dur_us": dur,
+                **({"ts_us": float(ts_dec)} if ts_dec is not None else {}),
+                **({"stream": lane} if lane else {}),
+            })
+            if ts_dec is not None:
+                spans.append((ts_dec, ts_dec + dur_dec))
+            by_kernel[(name, label)].append(dur)
+        elif on_hw_process or task_type:
+            label = task_type or category or name or "unknown"
+            unrecognized_tasks[label] += 1
+
+    kernels = [
+        {"name": name, "task_type": task_type, "count": len(durs),
+         "total_us": sum(durs), "mean_us": statistics.mean(durs)}
+        for (name, task_type), durs in by_kernel.items()
+    ]
+    kernels.sort(key=lambda row: (-row["total_us"], row["name"]))
+    total_us = sum(e["dur_us"] for e in hardware_events)
+    busy_us = _merge_intervals(spans) if spans else total_us
+    clock_summary = None
+    if clocks:
+        clock_summary = {
+            "samples": len(clocks), "min": min(clocks),
+            "median": statistics.median(clocks), "max": max(clocks),
+        }
+    return {
+        "complete": complete,
+        "active_lanes": active_lanes,
+        "recognized_tasks": dict(recognized_tasks),
+        "unrecognized_tasks": dict(unrecognized_tasks),
+        "hardware_kernels": kernels,
+        "hardware_events": hardware_events,
+        "device_kernel_count": len(hardware_events),
+        "device_kernel_sum_us": total_us,
+        "device_kernel_busy_us": busy_us,
+        "clock_mhz": clock_summary,
+    }
 
 
 def _nonnegative(value, name):
@@ -277,11 +416,25 @@ def _chrome_trace(raw):
         return _instr_timeline(instructions)
     if not complete:
         raise ValueError("trace contains no complete events")
-    return {"kind": "chrome_trace", "complete_events": complete}
+    hw = _classify_hardware_trace(raw)
+    report = {"kind": "chrome_trace", "complete_events": complete}
+    if hw["device_kernel_count"] or hw["unrecognized_tasks"] or hw["clock_mhz"]:
+        report.update(
+            device_kernel_count=hw["device_kernel_count"],
+            device_kernel_sum_us=hw["device_kernel_sum_us"],
+            device_kernel_busy_us=hw["device_kernel_busy_us"],
+            recognized_tasks=hw["recognized_tasks"],
+            unrecognized_tasks=hw["unrecognized_tasks"],
+            hardware_kernels=hw["hardware_kernels"],
+            hardware_events=hw["hardware_events"],
+        )
+        if hw["clock_mhz"] is not None:
+            report["clock_mhz"] = hw["clock_mhz"]
+    return report
 
 
 class AscendProfileBackend:
-    tables = ("OpBasicInfo.csv", "PipeUtilization.csv", "L2Cache.csv", "ArithmeticUtilization.csv")
+    tables = ("OpBasicInfo.csv", "PipeUtilization.csv", "L2Cache.csv", "ArithmeticUtilization.csv", "kernel_details.csv")
 
     def _artifacts(self, path):
         path = Path(path).resolve()
@@ -300,9 +453,10 @@ class AscendProfileBackend:
                 if len(batches) > 1:
                     raise ValueError("multiple benchmark captures; select one evaluation directory")
                 batch = batches[0] if batches else path
-                traces = sorted(batch.glob("[0-9]*/trace.json"))
-                if traces:
-                    return traces
+                case_dirs = sorted(d for d in batch.iterdir() if d.is_dir() and d.name.isdigit())
+                captured = [p for d in case_dirs for p in (d / "trace.json", d / "kernel_details.csv") if p.is_file()]
+                if captured:
+                    return captured
             if not files or len({p.name for p in files}) != len(files):
                 raise ValueError("empty or ambiguous msprof directory")
             return files
@@ -351,18 +505,32 @@ class AscendProfileBackend:
 
     def _views(self, path):
         views = {"summary": []}
-        for artifact in self._artifacts(path):
+        artifacts = self._artifacts(path)
+        table_counts = Counter(a.stem for a in artifacts if a.name in self.tables)
+        root = Path(path).resolve()
+        for artifact in artifacts:
+            source = str(artifact.relative_to(root)) if root.is_dir() else artifact.name
             if artifact.name in self.tables:
-                views["summary"].append({"file": artifact.name, "kind": "msprof_csv"})
-                views[artifact.stem] = artifact
+                view_name = artifact.stem if table_counts[artifact.stem] == 1 else f"{artifact.parent.name}/{artifact.stem}"
+                views["summary"].append({"file": source, "kind": "msprof_csv", "view": view_name})
+                views[view_name] = artifact
                 continue
             data = self.parse_trace(artifact)
-            source = str(artifact.relative_to(Path(path).resolve())) if Path(path).is_dir() else artifact.name
             summary = {"file": source, "kind": data["kind"]}
-            for key in ("complete_events", "total_wait_us"):
+            for key in ("complete_events", "total_wait_us", "device_kernel_count", "device_kernel_sum_us",
+                        "device_kernel_busy_us", "recognized_tasks", "unrecognized_tasks", "clock_mhz"):
                 if key in data:
                     summary[key] = data[key]
             views["summary"].append(summary)
+            if data.get("hardware_kernels") or data.get("unrecognized_tasks"):
+                for row in data.get("hardware_kernels", []):
+                    views.setdefault("hardware_kernels", []).append(
+                        {"section": "recognized", "value": row, "file": source}
+                    )
+                for task_type, count in sorted(data.get("unrecognized_tasks", {}).items()):
+                    views.setdefault("hardware_kernels", []).append(
+                        {"section": "unrecognized", "value": {"task_type": task_type, "count": count}, "file": source}
+                    )
             for view, keys in (("mark_stamp", ("regions", "point_markers", "warnings", "pipe_busy_summary")),
                                ("instr_timeline", ("top_waits", "top_execs"))):
                 for key in keys:
@@ -542,26 +710,54 @@ class AscendRuntime(AscendMeasurementBackend, AscendTargetVerifier):
         except (RuntimeError, NotImplementedError):
             return None
 
-    def check_fallback(self, fn):
+    def time_device_kernel(self, fn):
         with tempfile.TemporaryDirectory() as output:
             trace = self.capture_profile(fn, Path(output))
-            raw = json.loads(trace.read_text(encoding="utf-8"))
-        events = raw.get("traceEvents", []) if isinstance(raw, dict) else raw
-        complete = [e for e in events if e.get("ph") == "X"]
-        lanes = {(e.get("pid"), e.get("tid")): e.get("args", {}).get("name", "")
-                 for e in events if e.get("ph") == "M" and e.get("name") == "thread_name"}
-        active_lanes = [lanes.get((e.get("pid"), e.get("tid")), "") for e in complete]
-        fallback = self.check_no_aicpu_fallback([complete, active_lanes])
-        if not fallback["ok"]:
-            return fallback
-        engines = {"kernel", "ai_core", "ai_vector", "ai_vector_core", "aicore", "aivectorcore", "cube", "vector"}
-        for event, lane in zip(complete, active_lanes):
-            category = str(event.get("cat", "")).lower()
-            task_type = event.get("args", {}).get("Task Type", "")
-            if category in engines or (category == "ascend_hardware" and
-                    any(str(t).lower().replace(" ", "_") in engines for t in (task_type, lane, event.get("tid")))):
-                return fallback
-        return {"ok": False, "reason": "missing device kernel events"}
+            raw = json.loads(trace.read_text(encoding="utf-8-sig"))
+        info = _classify_hardware_trace(raw)
+        if not info["device_kernel_count"] or info["device_kernel_busy_us"] <= 0:
+            raise ValueError("no positive-duration device kernel events observed")
+        return info["device_kernel_busy_us"] / 1000.0
+
+    def _persist_failure_artifacts(self, output_dir, failure_dir):
+        if failure_dir is None:
+            return None
+        dest = Path(failure_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        saved_trace = None
+        for name in ("trace.json", "kernel_details.csv"):
+            src = Path(output_dir) / name
+            if src.is_file():
+                target = dest / name
+                shutil.copy2(src, target)
+                if name == "trace.json":
+                    saved_trace = str(target)
+        return saved_trace
+
+    def check_fallback(self, fn, *, failure_dir=None):
+        with tempfile.TemporaryDirectory() as output:
+            trace = self.capture_profile(fn, Path(output))
+            raw = json.loads(trace.read_text(encoding="utf-8-sig"))
+            info = _classify_hardware_trace(raw)
+            fallback = self.check_no_aicpu_fallback([info["complete"], info["active_lanes"]])
+            diag = {
+                "recognized_tasks": info["recognized_tasks"],
+                "unrecognized_tasks": info["unrecognized_tasks"],
+                "kernel_count": info["device_kernel_count"],
+                "kernel_sum_us": info["device_kernel_sum_us"],
+                "kernel_busy_us": info["device_kernel_busy_us"],
+                "kernels": info["hardware_kernels"][:20],
+            }
+            if not fallback["ok"]:
+                saved = self._persist_failure_artifacts(output, failure_dir)
+                return {**fallback, **diag, **({"trace": saved} if saved else {})}
+            if info["device_kernel_count"] > 0:
+                return {**fallback, **diag}
+            saved = self._persist_failure_artifacts(output, failure_dir)
+            return {
+                "ok": False, "reason": "missing device kernel events", **diag,
+                **({"trace": saved} if saved else {}),
+            }
 
     def capture_profile(self, fn, output_dir):
         runtime = _runtime()
@@ -587,6 +783,9 @@ class AscendRuntime(AscendMeasurementBackend, AscendTargetVerifier):
             if len(traces) != 1 or not traces[0].stat().st_size:
                 raise RuntimeError("profiler did not produce one nonempty Chrome trace")
             traces[0].replace(trace)
+            csvs = [p for p in Path(stage).rglob("kernel_details.csv") if p.is_file() and p.stat().st_size]
+            if len(csvs) == 1:
+                csvs[0].replace(out / "kernel_details.csv")
         return trace
 
 
