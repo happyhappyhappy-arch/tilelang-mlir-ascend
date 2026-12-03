@@ -4,7 +4,7 @@
 
 **面向 [TileLang](https://github.com/tile-ai/tilelang) 前沿算子研发的轻量化、多后端工程底座。**
 
-防漂移评测与精度门禁 · 离线 Roofline 与源码行级归因 · 可插拔硬件包与知识库 · 可选远程环境 MCP 与批量编排。
+防漂移评测与精度门禁 · 离线 Roofline 与可插拔知识库 · 目标专属 Profiling 技能 · 可选远程环境 MCP 与批量编排。
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [解决什么问题](#为什么需要-tilelang-harness) · [架构总览](#架构总览) · [提供哪些工具](#核心工具清单) · [硬件支持](#硬件后端支持) · [快速上手](#快速上手) · [架构设计文档](docs/architecture.zh-CN.md)
 
@@ -23,8 +23,8 @@
 
 - **自然四阶段主线，零审批官僚**：保留算子研发最自然的四个阶段——**明确任务（Define）→ 冻结标杆（Freeze Baseline）→ 迭代优化（Iterate）→ 完整验收（Deliver）**，用轻量 JSON 检查点取代厚重的手填 Markdown 审批流。
 - **原生 Python 评测，贴合真实算子脚本**：精度验证、同批 AB/BA 计时与按需 `--profile` 采集留在开发者熟悉的 `bench_<op>.py` 脚本中，直接操作原生 PyTorch / 加速器 Tensor；底层通过极薄评测库（`tilelang_harness.bench`）与标准模板（`bench_template.py`）用代码强执行考卷防篡改校验与“精度全过才计时”门禁。
-- **三个聚焦的纯离线 CLI 工具**：仅将脱离设备进程、且模型容易出错的三类能力做成无状态 CLI（`tilelang-harness`）——**Roofline 算术**、**大 Trace 离线解析**、**可插拔知识检索与沉淀**。
-- **核心零厂商泄漏**：核心 Python 包不含任何厂商 SDK 导入或硬件假设；所有后端适配、硬件参数表、解析器、专项技能与示例均隔离在 `targets/<name>/`。
+- **聚焦的纯离线 CLI 工具**：仅将脱离设备进程、且模型容易出错的确定性能力做成无状态 CLI（`tilelang-harness`）——**Roofline 算术**与**可插拔知识检索与沉淀**（以及延迟晋升 `promote`）。深度硬件归因留给原生 `--profile` 采集与目标专属 Profiling 技能，不在核心层做脆弱的二次解析。
+- **核心零厂商泄漏**：核心 Python 包不含任何厂商 SDK 导入或硬件假设；所有后端适配、硬件参数表、专项技能与示例均隔离在 `targets/<name>/`。
 - **面向多算子并行与“本地 Agent + 远程多环境”真实研发场景**：所有运行日志与产物统一收口于 `.tilelang-harness/<project>/runs/<run-id>/`，彻底避免同仓多算子 × 多 Agent 写冲突；并提供可选的远程环境 MCP 架构规范，让本地 Agent 有序调用多台远程算力环境，告别野蛮的裸 SSH 拼接。
 
 ---
@@ -41,13 +41,13 @@
            【设备进程内原生操作 Tensor】            【纯 CPU 无状态离线 CLI】
                                ▼                                ▼
 ┌─────────────────────────────────────────┐  ┌───────────────────────────────┐
-│  标准评测模板 + 极薄 Python 评测库       │  │  三个离线确定性 CLI 工具       │
+│  标准评测模板 + 极薄 Python 评测库       │  │  离线确定性 CLI 工具           │
 │  `bench_template.py` + `tilelang_harness│  │  `tilelang-harness <verb>`     │
 │  .bench`                                │  │  • `roofline`: 算 MFU/BWU/上限│
-│  • 考卷 SHA-256 防篡改校验               │  │  • `profile`: 离线解析大 dump │
-│  • 精度全过前置门禁 + 整网一致 buffer    │  │    定位瓶颈阶段与源码行号      │
-│  • 同批 AB/BA 计时 + 清 Cache + 时钟检查 │  │  • `kb`: 可插拔检索与沉淀      │
-│  • `--profile` 采集 + 自动记账与 best    │  │    (local / 自定义 RAG / none)│
+│  • 考卷 SHA-256 防篡改校验               │  │  • `kb`: 可插拔检索与沉淀      │
+│  • 精度全过前置门禁 + 整网一致 buffer    │  │    (local / 自定义 RAG / none)│
+│  • 同批 AB/BA 计时 + 清 Cache + 时钟检查 │  │  • `promote`: 独立复核后晋升   │
+│  • `--profile` 采集 + 自动记账与 best    │  │    `best.json`/`group_best`   │
 └───────────────────┬─────────────────────┘  └──────────────┬────────────────┘
                     └──────────────────┬────────────────────┘
                                        ▼
@@ -73,8 +73,8 @@
 | **`npx tilelang-harness`** | 跨平台 Node.js CLI | 面向 Codex / Claude Code / Antigravity / `.agent` 的安装与生命周期管理（`init`、`targets`、`doctor`、`upgrade`、`rollback`、`uninstall`）。 |
 | **`bench_template.py` + `tilelang_harness.bench`** | Python 模板 + 极薄进程内评测库 | 在真实 `bench_<op>.py`（并支持 `pytest` 复用）中一体化完成考卷哈希校验、全量精度门禁、清 Cache/稳频/AB-BA 计时与 `--profile` 采集，并自动记录至 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`。 |
 | **`tilelang-harness roofline`** | 离线 Python CLI | 基于 `targets/<name>/hardware/` 确定性计算多引擎 Roofline、MFU、BWU 与受限资源，消除模型心算偏差。 |
-| **`tilelang-harness profile`** | 离线 Python CLI | 离线解析落盘的原始 profiler/trace 目录，输出紧凑的阶段耗时、核间长尾与源码行号归因。 |
 | **`tilelang-harness kb`** | 可插拔 Python 模块与 CLI | 统一 `KnowledgeBackend` 检索与沉淀接口，支持内置 `local`、用户自定义 RAG/向量库插件，或 `none`（外部 MCP）。详见 [docs/custom-kb.md](docs/custom-kb.md)。 |
+| **`tilelang-harness promote`** | 离线 Python CLI | 面向延迟晋升模式，在独立复核完成后将指定的历史评测记录晋升为 `best.json` / `group_best.json`。 |
 | **远程环境 MCP** *（远期规划）* | 可选 MCP 传输层边界 | 解决“本地挂 Agent、远程挂多套硬件环境”的规范调用问题（环境探测、增量同步、带设备锁提交、紧凑结果回传），替代野蛮裸 SSH。 |
 | **Autopilot 模式** *（可选）* | `--with-autopilot` / `tilelang_harness.autopilot` | 面向小模型或高吞吐批量算子流水线的强约束全节点编排模式（含项目记录、搜索树队列与 worktree 隔离）。 |
 
@@ -82,11 +82,11 @@
 
 ## 硬件后端支持
 
-保持严格诚实的后端支持矩阵——不写未验证的伪解析器或臆测硬件峰值表，也不引入脱离 TileLang 实际编译目标的虚拟 CPU 后端（核心库单元测试通过内部测试夹具独立覆盖）：
+保持严格诚实的后端支持矩阵——不写未验证的伪适配或臆测硬件峰值表，也不引入脱离 TileLang 实际编译目标的虚拟 CPU 后端（核心库单元测试通过内部测试夹具独立覆盖）：
 
 | 后端 | 状态 | 能力范围 | 说明 |
 | --- | --- | --- | --- |
-| `ascend` | **Active** | 运行时钩子、Profiler 解析、Roofline、知识库 | 华为昇腾 NPU 参考硬件包（`targets/ascend/`：适配器、硬件表、基线仓表、微架构知识卡、技能与示例） |
+| `ascend` | **Active** | 运行时钩子、Roofline、知识库 | 华为昇腾 NPU 参考硬件包（`targets/ascend/`：适配器、硬件表、基线仓表、微架构知识卡、技能与示例） |
 | `cuda` | **Placeholder** | — | 社区开放占位槽（`targets/cuda/`）— [单 PR 接入指南](docs/adding-a-target.md) |
 | `rocm` | **Placeholder** | — | 社区开放占位槽（`targets/rocm/`）— [单 PR 接入指南](docs/adding-a-target.md) |
 | `_template` | **Scaffold** | — | 标准新后端脚手架（`targets/_template/`） |
@@ -119,11 +119,10 @@ npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --host cod
 
 npm 命令使用当前环境的 Python 3.10+ 执行包内模块。
 
-纯 Python 容器中可复制已安装的 optimize 技能的完整 `runtime/` 目录，把其中的 `python/` 加入 `PYTHONPATH`，再运行 `python -m tilelang_harness kb --query roofline`。同一入口也支持 `profile` 和 `roofline`。
+纯 Python 容器中可复制已安装的 optimize 技能的完整 `runtime/` 目录，把其中的 `python/` 加入 `PYTHONPATH`，再运行 `python -m tilelang_harness kb --query roofline`。同一入口也支持 `roofline` 和 `promote`。
 
 ```bash
 tilelang-harness kb --query roofline
-tilelang-harness profile --target ascend --path ./profile --list-views
 ```
 
 所有离线 CLI 输出统一 JSON 信封 `{"operation","target","ok","result","error"}`，并自动按项目与运行实例隔离落盘至 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`（`--project` 默认 `_adhoc`；`--run` 默认进程唯一 ID；可用 `--no-history` 关闭）：

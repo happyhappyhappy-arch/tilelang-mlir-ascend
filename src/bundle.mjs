@@ -1392,8 +1392,15 @@ function computeRuntimeFingerprint(rootDir) {
     'package.json',
     'python/tilelang_harness/bench/__init__.py',
     'python/tilelang_harness/cli.py',
-    'targets/ascend/adapter.py',
   ];
+  const targetsDir = path.join(rootDir, 'targets');
+  if (fs.existsSync(targetsDir) && fs.statSync(targetsDir).isDirectory()) {
+    for (const entry of fs.readdirSync(targetsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isDirectory() && !entry.name.startsWith('_')) {
+        probes.push(path.join('targets', entry.name, 'adapter.py'));
+      }
+    }
+  }
   let matched = 0;
   for (const rel of probes) {
     const filePath = path.join(rootDir, rel);

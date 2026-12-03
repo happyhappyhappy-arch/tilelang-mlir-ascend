@@ -53,7 +53,6 @@ Usage:
 Commands:
   setup       Install the CLI globally and select agent skills (default in TTY)
   init        Install TileLang Harness skills and instructions (global or local)
-  profile     Inspect saved profiler output
   roofline    Calculate hardware utilization and performance bounds
   kb          Search, read or distill knowledge cards
   promote     Commit a deferred bench evaluation to best.json / group_best.json
@@ -331,7 +330,7 @@ export async function main(
   };
   const pkg = getPackageInfo();
   try {
-    if (['kb', 'profile', 'roofline', 'promote'].includes(argv[0])) return await runOffline(argv, streams);
+    if (['kb', 'roofline', 'promote'].includes(argv[0])) return await runOffline(argv, streams);
     const { command: rawCommand, args, flags } = parseArgs(argv);
 
     if (flags.version && !rawCommand) {

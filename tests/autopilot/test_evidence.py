@@ -177,7 +177,7 @@ def test_discovered_and_inline_plans(tmp_path, ledger_factory):
         ref = ledger.store.reference(ledger.json("plan.json", data))
         parsed, _, spec = evidence.read_plan(ledger.store, ref)
         assert parsed == data and spec == expected
-    for patch in ({"status": "placeholder", "adapter": None}, {"capabilities": ["profile_parse"]}):
+    for patch in ({"status": "placeholder", "adapter": None}, {"capabilities": ["roofline"]}):
         (directory / "target.json").write_text(json.dumps({**manifest, **patch}))
         with pytest.raises(Invalid, match="unsupported execution backend"):
             resolve_backend_spec({"backend": "fast"}, targets_dir=targets, include_entry_points=False)

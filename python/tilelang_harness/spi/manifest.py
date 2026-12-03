@@ -9,7 +9,7 @@ from typing import Any
 
 SCHEMA_VERSION = "tilelang-harness/target@1"
 VALID_STATUSES = frozenset({"active", "placeholder"})
-VALID_CAPABILITIES = frozenset({"runtime", "profile_parse", "roofline", "knowledge"})
+VALID_CAPABILITIES = frozenset({"runtime", "roofline", "knowledge"})
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,7 @@ python -m tilelang_harness.autopilot search --workspace . --project "$project" -
 The project and search ledger live under `.tilelang-harness/<project>/`. Resume with `project --workspace . list` and `search --workspace . --project "$project" show`. For each candidate, set `TILELANG_HARNESS_PROJECT` and `TILELANG_HARNESS_RUN` so the measurements share a run history.
 
 1. Query `tilelang-harness kb` and run the native bench exam against the independent reference.
-2. Use paired case measurements, `tilelang-harness profile` on saved artifacts, and `tilelang-harness roofline` to test the hypothesis.
+2. Use paired case measurements, `tilelang-harness roofline`, and target profiling skills on saved artifacts to test the hypothesis.
 3. Record decisions and evidence with the same workspace, project and owner. Use a stable `event_id` in each operation JSON so retries are idempotent.
 4. For concurrent workers, apply a `queue-enable` operation with the workspace-relative authority file and approved `max_parallel`. Apply `enqueue` records with dependencies, then inspect `search --workspace . --project "$project" ready` before admitting work. Give each writable candidate its own registered worktree.
 

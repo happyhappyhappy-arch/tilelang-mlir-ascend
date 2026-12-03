@@ -50,4 +50,4 @@ description: 补充昇腾 TileLang 算子生成与优化方法，指导引擎选
 
 - **VF 核查**：密集连续算术段是否确实生成了 `SimdVF`（而非意外退化为 `SimtVF`）？是否消除了热循环内的标量 GM 访存与 64-bit 整数除法？
 - **存储与同步核查**：物理 UB/L1 分配是否超限或被迫退回单缓冲？多缓冲读区与非满宽尾块是否已正确初始化/掩码？
-- **性能归因**：使用 `tilelang-harness roofline --target ascend` 定天花板，并用 `tilelang-harness profile --target ascend` 对比设备 kernel 时长；需要核内 pipe 阻塞或源码行归因时，调用 `ascend950-device-profiling`（`mark_stamp` / `InstrTimeline`）或 `ascend950-simulation`。
+- **性能归因**：使用 `tilelang-harness roofline --target ascend` 定天花板，并用单次 `--profile` 留存的 `kernel_details.csv` 核对设备 kernel 时长（切勿直接将原始大 `trace.json` 读入上下文）；需要核内 pipe 阻塞或源码行归因时，调用 `ascend950-device-profiling`（`mark_stamp` / `InstrTimeline`）或 `ascend950-simulation`。

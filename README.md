@@ -4,7 +4,7 @@
 
 **A lightweight, multi-backend engineering harness for developing and optimizing frontier [TileLang](https://github.com/tile-ai/tilelang) kernels.**
 
-Drift-proof benchmarking & accuracy gates · Offline roofline & profiler attribution · Pluggable hardware targets & KB · Optional remote-environment MCP & autopilot.
+Drift-proof benchmarking & accuracy gates · Offline roofline & pluggable KB · Target profiling skills · Optional remote-environment MCP & autopilot.
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Why](#why-tilelang-harness) · [Architecture](#architecture-at-a-glance) · [Tools](#whats-included) · [Backends](#hardware-backends) · [Quick Start](#quick-start) · [Architecture Spec](docs/architecture.md)
 
@@ -23,8 +23,8 @@ Iterating on a real GPU/NPU kernel across dozens of optimization rounds—with d
 
 - **Natural workflow, zero approval bureaucracy**: Follows the four stages kernel engineers naturally use—**Define → Freeze Baseline → Iterate → Deliver**—with lightweight JSON checkpoints instead of mandatory multi-form handoffs.
 - **Native Python evaluation, not synthetic tensor CLIs**: Correctness verification, paired timing, and on-demand profiling stay together inside a standard Python `bench_<op>.py` script operating directly on live PyTorch / accelerator tensors, backed by a thin evaluation helper (`tilelang_harness.bench`) and template (`bench_template.py`) that enforce frozen-exam checks and accuracy-before-timing gates in code.
-- **Three focused offline CLI tools**: Only tasks that are genuinely device-independent and error-prone for models—**roofline arithmetic**, **offline profiler/trace parsing**, and **pluggable knowledge retrieval & distillation**—live in stateless CLI commands (`tilelang-harness`).
-- **Clean multi-backend isolation**: Core packages contain zero vendor SDK imports or hardware assumptions. Every backend adapter, hardware catalog, parser, skill pack, and example lives cleanly inside `targets/<name>/`.
+- **Focused offline CLI tools**: Only tasks that are genuinely device-independent and error-prone for models—**roofline arithmetic** and **pluggable knowledge retrieval & distillation** (plus `promote` for deferred promotion)—live in stateless CLI commands (`tilelang-harness`). Deep hardware profiling stays in native `--profile` captures and target-specific profiling skills rather than fragile core trace parsers.
+- **Clean multi-backend isolation**: Core packages contain zero vendor SDK imports or hardware assumptions. Every backend adapter, hardware catalog, skill pack, and example lives cleanly inside `targets/<name>/`.
 - **Built for real multi-operator & remote-hardware workflows**: Isolates logs and artifacts under `.tilelang-harness/<project>/runs/<run-id>/` so parallel agents working on multiple operators in one repo never collide, and defines an optional Remote-Environment MCP boundary for local agents targeting remote accelerator hosts.
 
 ---
@@ -41,13 +41,13 @@ Iterating on a real GPU/NPU kernel across dozens of optimization rounds—with d
          [In-process on live device tensors]      [Pure-CPU offline CLI]
                                ▼                                ▼
 ┌─────────────────────────────────────────┐  ┌───────────────────────────────┐
-│  Native Python Bench Template & Helper  │  │  3 Offline CLI Tools          │
+│  Native Python Bench Template & Helper  │  │  Offline CLI Tools            │
 │  `bench_template.py` + `tilelang_harness│  │  `tilelang-harness <verb>`     │
 │  .bench`                                │  │  • `roofline`: MFU/BWU/ceiling│
-│  • Frozen exam SHA-256 verification     │  │  • `profile`: parse raw dumps │
-│  • Full-case accuracy gate before timing│  │    to bottleneck & source line│
-│  • Paired AB/BA timing + flush + clocks │  │  • `kb`: pluggable search,    │
-│  • `--profile` capture + auto ledger    │  │    read & distill (RAG/local) │
+│  • Frozen exam SHA-256 verification     │  │  • `kb`: pluggable search,    │
+│  • Full-case accuracy gate before timing│  │    read & distill (RAG/local) │
+│  • Paired AB/BA timing + flush + clocks │  │  • `promote`: deferred best   │
+│  • `--profile` capture + auto ledger    │  │    promotion from history     │
 └───────────────────┬─────────────────────┘  └──────────────┬────────────────┘
                     └──────────────────┬────────────────────┘
                                        ▼
@@ -73,8 +73,8 @@ For full architecture specifications, hardware abstraction interfaces, `bench` l
 | **`npx tilelang-harness`** | Cross-platform Node.js CLI | Multi-host installer (`init`, `targets`, `doctor`, `upgrade`, `rollback`, `uninstall`) for Codex, Claude Code, Antigravity, and `.agent`. |
 | **`bench_template.py` + `tilelang_harness.bench`** | Python template & thin in-process helper | Keeps accuracy, paired AB/BA timing, cache flush, clock checks, and `--profile` capture inside native `bench_<op>.py` (and reusable in `pytest`) on real tensors; auto-logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`. |
 | **`tilelang-harness roofline`** | Offline Python CLI | Deterministic multi-engine roofline, MFU, BWU, and bottleneck classification from `targets/<name>/hardware/`. |
-| **`tilelang-harness profile`** | Offline Python CLI | Parses raw profiler/trace directories produced during benchmark runs into compact per-stage, per-core, and source-line summaries. |
 | **`tilelang-harness kb`** | Pluggable Python module & CLI | Knowledge retrieval & distillation behind `KnowledgeBackend` (`local` Markdown, custom RAG/vector DB plugin, or `none` for external MCP). See [docs/custom-kb.md](docs/custom-kb.md). |
+| **`tilelang-harness promote`** | Offline Python CLI | Promotes a deferred `bench` evaluation record to `best.json` / `group_best.json` after independent post-check. |
 | **Remote-Environment MCP** *(planned)* | Optional MCP transport boundary | Bridges a local coding agent to multiple remote accelerator hosts/containers (probe, sync, job execution with device locks, compact result fetch) instead of ad-hoc SSH. |
 | **Autopilot Mode** *(optional)* | `--with-autopilot` / `tilelang_harness.autopilot` | Strong-constraint full-node orchestration with search-tree queues and worktrees for automated multi-operator batch pipelines. |
 
@@ -82,11 +82,11 @@ For full architecture specifications, hardware abstraction interfaces, `bench` l
 
 ## Hardware Backends
 
-We keep the backend matrix strictly honest—no speculative parsers, no unverified peak tables, and no synthetic CPU accelerator target (core unit tests use internal test fixtures):
+We keep the backend matrix strictly honest—no speculative adapters, no unverified peak tables, and no synthetic CPU accelerator target (core unit tests use internal test fixtures):
 
 | Backend | Status | Capabilities | Notes |
 | --- | --- | --- | --- |
-| `ascend` | **Active** | Runtime hooks, offline profile parser, roofline, knowledge | Huawei Ascend NPU reference pack (`targets/ascend/`: adapter, hardware, baselines, knowledge, skills, examples) |
+| `ascend` | **Active** | Runtime hooks, roofline, knowledge | Huawei Ascend NPU reference pack (`targets/ascend/`: adapter, hardware, baselines, knowledge, skills, examples) |
 | `cuda` | **Placeholder** | — | Open community slot (`targets/cuda/`) — [contribute in 1 PR](docs/adding-a-target.md) |
 | `rocm` | **Placeholder** | — | Open community slot (`targets/rocm/`) — [contribute in 1 PR](docs/adding-a-target.md) |
 | `_template` | **Scaffold** | — | Starter backend template (`targets/_template/`) |
@@ -130,11 +130,10 @@ The installer tracks managed files in `manifest.json`, supports transactional `u
 
 The npm command runs the bundled modules with Python 3.10+ from your environment.
 
-In a Python-only container, copy the installed optimize skill’s complete `runtime/` directory, put its `python/` on `PYTHONPATH`, and use `python -m tilelang_harness kb --query roofline`. The same module accepts `profile` and `roofline`.
+In a Python-only container, copy the installed optimize skill’s complete `runtime/` directory, put its `python/` on `PYTHONPATH`, and use `python -m tilelang_harness kb --query roofline`. The same module accepts `roofline` and `promote`.
 
 ```bash
 tilelang-harness kb --query roofline
-tilelang-harness profile --target ascend --path ./profile --list-views
 ```
 
 All offline CLI commands emit one canonical JSON envelope `{"operation","target","ok","result","error"}` and isolate runtime logs under `.tilelang-harness/<project>/runs/<run-id>/history.jsonl` (`--project` defaults to `_adhoc`; `--run` defaults to a per-process ID; disable with `--no-history`):

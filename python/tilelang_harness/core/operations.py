@@ -37,22 +37,6 @@ def _load_target(target, targets_dir):
         raise
 
 
-def run_profile(target, path, *, view="summary", limit=20, offset=0, list_views=False,
-                project=None, run=None, history=DEFAULT_HISTORY, targets_dir=None):
-    def execute():
-        parser = _load_target(target, targets_dir).parser
-        if parser is None:
-            raise ValueError(f"target {target!r} has no profile parser")
-        if list_views:
-            return {"views": parser.list_views(Path(path))}
-        if not 1 <= limit <= 100 or offset < 0:
-            raise ValueError("limit must be 1..100 and offset must be nonnegative")
-        return parser.parse(Path(path), view=view, limit=limit, offset=offset)
-
-    return _complete("profile", target, dict(path=path, view=view, limit=limit, offset=offset,
-                     list_views=list_views), history, execute, project=project, run=run)
-
-
 def run_roofline(target, device, ops, bytes_moved, duration_ms, *, dtype="fp32", engine="default",
                  project=None, run=None, history=DEFAULT_HISTORY, targets_dir=None, actual_ops=None, layer_bytes=None):
     arguments = dict(device=device, ops=ops, bytes_moved=bytes_moved, duration_ms=duration_ms,

@@ -15,7 +15,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="tilelang-harness")
     commands = parser.add_subparsers(dest="command", required=True)
     verbs = {}
-    for name in ("profile", "roofline", "kb"):
+    for name in ("roofline", "kb"):
         verb = commands.add_parser(name, argument_default=argparse.SUPPRESS)
         verb.add_argument("--target", required=name != "kb")
         verb.add_argument("--project", metavar="SLUG")
@@ -29,13 +29,6 @@ def main(argv=None):
     promote.add_argument("--project", required=True, metavar="SLUG")
     promote.add_argument("--run", required=True, metavar="SLUG")
     promote.add_argument("--evaluation-id", metavar="ID")
-
-    profile = verbs["profile"]
-    profile.add_argument("--path", required=True)
-    profile.add_argument("--list-views", action="store_true")
-    profile.add_argument("--view")
-    profile.add_argument("--limit", type=int)
-    profile.add_argument("--offset", type=int)
 
     roofline = verbs["roofline"]
     roofline.add_argument("--device", required=True)

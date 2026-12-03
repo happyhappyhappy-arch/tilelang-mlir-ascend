@@ -8,9 +8,9 @@ See also: [Architecture](architecture.md) · [Adding a Target](adding-a-target.m
 
 ## Shipped Foundation
 
-- **Evaluation and analysis**: Native Python bench with a frozen baseline, paired timing and run history. The npm CLI provides offline profile, roofline and knowledge queries.
+- **Evaluation and analysis**: Native Python bench with a frozen baseline, paired timing, on-demand profiler capture and run history. The npm CLI provides offline roofline, knowledge queries, and deferred best promotion.
 - **Active Hardware Targets**:
-  - `ascend` — Huawei Ascend NPU target pack (`targets/ascend/`) with measurement, profiling/simulation trace tooling, verified Ascend 950 roofline catalogs, examples, and distilled micro-architecture cards.
+  - `ascend` — Huawei Ascend NPU target pack (`targets/ascend/`) with runtime hooks, verified Ascend 950 roofline catalogs, target profiling/simulation skills, examples, and distilled micro-architecture cards.
 - **Ultra-Thin Skills & Opt-In Autopilot**: Lean workflow skills (`tilelang-optimize`, `tilelang-distill`), multi-host `npx` installer (`codex`, `claude-code`, `antigravity`, `.agent`), and opt-in `tilelang-autopilot` (`--with-autopilot`) for multi-operator batch pipelines.
 - **Pluggable Knowledge Base (`tilelang_harness.kb`)**: Built-in zero-dependency `local` Markdown store, custom `KnowledgeBackend` plugin loading (`pkg.mod:factory`, file path, or entry point), and clean `none` mode for external RAG/Wiki MCP servers.
 
@@ -21,8 +21,8 @@ See also: [Architecture](architecture.md) · [Adding a Target](adding-a-target.m
 ### 1. Community Target Onboarding (`cuda` & `rocm`)
 Graduate `targets/cuda/` and `targets/rocm/` from `placeholder` to `active` via self-contained target packs:
 - Verified hardware peak tables (compute throughput & memory bandwidth across common GPU SKUs).
-- Accurate timing (`measure`), profiler adapters (`ncu` / `rocprof` trace summaries), and roofline grounding.
-- Offline parser fixtures and full conformance coverage (`tests/targets/test_target_conformance.py`).
+- Accurate timing (`measure`), on-demand profiler capture (`ncu` / `rocprof`), target profiling skills, and roofline grounding.
+- CPU-safe conformance tests (`tests/targets/test_target_conformance.py`).
 - Contributions welcome in a single PR—see [Adding a Target](adding-a-target.md).
 
 ### 2. Static Pre-Compile Verifiers

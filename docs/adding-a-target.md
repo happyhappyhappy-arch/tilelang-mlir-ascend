@@ -25,15 +25,15 @@ Use schema `tilelang-harness/target@1` (unknown or duplicate keys are rejected):
   "display_name": "Readable Target Name",
   "status": "active",
   "adapter": "adapter.py:create_plugin",
-  "capabilities": ["runtime", "profile_parse", "roofline", "knowledge"],
+  "capabilities": ["runtime", "roofline", "knowledge"],
   "hardware_catalog": "hardware",
   "knowledge_dir": "knowledge",
   "description": "Concise one-line description of this backend"
 }
 ```
 
-- List only the capabilities your adapter actually implements (subset of `runtime`, `profile_parse`, `roofline`, `knowledge`).
-- Keep `"status": "placeholder"` and `"adapter": null` while a target is still a stub—never claim `"active"` with fake parsers or unverified hardware peak numbers.
+- List only the capabilities your adapter actually implements (subset of `runtime`, `roofline`, `knowledge`).
+- Keep `"status": "placeholder"` and `"adapter": null` while a target is still a stub—never claim `"active"` with unverified hardware peak numbers or stub runtime hooks.
 
 ## 3. Implement the SPI in `targets/<slug>/adapter.py`
 
@@ -42,7 +42,6 @@ Implement `create_plugin(manifest: TargetManifest)` returning a `TargetPlugin` m
 | Plugin field | SPI | Operations |
 | --- | --- | --- |
 | `runtime` | `DeviceRuntimeHooks` | Environment, synchronization, cache flush, clock readout, one callable timed in ms, separate capture, fallback evidence |
-| `parser` | `ProfileParser` | `list_views(path)` and `parse(path, *, view, limit, offset)` |
 | `hardware` | `HardwareCatalog` | Device lookup and roofline calculation |
 
 Set unsupported roles to `None`. Keep SDK imports inside runtime methods. A third-party distribution can expose a named `tilelang_harness.targets` entry point and include `<slug>/target.json` as package data for discovery.
@@ -61,7 +60,7 @@ Set unsupported roles to `None`. Keep SDK imports inside runtime methods. A thir
 
 ## 5. Add Conformance Tests & Verify
 
-1. Add a focused test file `tests/targets/test_<slug>_target.py` exercising `load_target("<slug>")` and every advertised capability (with offline fixtures for trace parsers and CPU-safe mocks where hardware is absent).
+1. Add a focused test file `tests/targets/test_<slug>_target.py` exercising `load_target("<slug>")` and every advertised capability (with CPU-safe mocks where hardware is absent).
 2. Extend `tests/targets/test_target_conformance.py` so discovery checks include `<slug>` as an active target.
 3. Run the full verification suite from the repository root:
 

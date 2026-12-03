@@ -65,10 +65,10 @@ def test_invalid_manifest(patch):
 def test_load_manifest(tmp_path):
     data = json.loads((FIXTURES / "cpu/target.json").read_text())
     path = tmp_path / "target.json"
-    path.write_text(json.dumps({**data, "capabilities": ["runtime", "profile_parse", "runtime"]}))
+    path.write_text(json.dumps({**data, "capabilities": ["runtime", "roofline", "runtime"]}))
     manifest = load_manifest(tmp_path)
     assert manifest == load_manifest(path) and manifest.root == tmp_path
-    assert manifest.capabilities == ("runtime", "profile_parse")
+    assert manifest.capabilities == ("runtime", "roofline")
     for invalid in ('{"schema":', '{"name":"x","name":"y"}', '[]'):
         path.write_text(invalid)
         with pytest.raises(ValueError):

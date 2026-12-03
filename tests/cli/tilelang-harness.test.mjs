@@ -644,12 +644,10 @@ test('packed npm tarball initializes, doctors, and uninstalls in an isolated dir
       return JSON.parse(res.stdout);
     }
     assert.ok(offline(['kb', '--query', 'roofline']).result.items.length);
-    fs.writeFileSync(path.join(workspace, 'OpBasicInfo.csv'), 'name\nexample\n');
-    assert.equal(offline(['profile', '--target', 'ascend', '--path', 'OpBasicInfo.csv',
-      '--view', 'OpBasicInfo']).result.rows[0].name, 'example');
     assert.ok(offline(['roofline', '--target', 'ascend', '--device', 'ascend950dt-32',
       '--ops', '100', '--bytes-moved', '40', '--duration-ms', '1']).ok);
-    assert.equal(offline(['profile', '--target', 'ascend', '--path', 'missing'], 1).ok, false);
+    assert.equal(offline(['roofline', '--target', 'ascend', '--device', 'unknown-device',
+      '--ops', '100', '--bytes-moved', '40', '--duration-ms', '1'], 1).ok, false);
 
     const packedTargets = offline(['targets', '--json']);
     assert.ok(!packedTargets.some((t) => t.name === 'cpu'));

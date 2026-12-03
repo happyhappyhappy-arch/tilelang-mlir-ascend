@@ -36,5 +36,5 @@ Document any intentional deviation and its expected performance trade-off rather
 Progress from cheapest to most expensive verification:
 
 1. **Analytical & CPU modeling (seconds)**: Check arithmetic intensity, theoretical off-chip traffic, atomic write contention, and tile wave quantization. Eliminate directions that worsen theoretical traffic or contention before touching hardware.
-2. **Targeted micro-benchmarking & profiling (minutes)**: Run the native bench for accuracy and paired timing, then use `tilelang-harness profile` on a separate capture on representative small and full shapes to inspect dominant stalls, memory throughput, and instruction mix.
+2. **Targeted micro-benchmarking & profiling (minutes)**: Run the native bench for accuracy and paired timing, then capture a separate `--profile` run on representative small and full shapes and inspect compact native summary tables or target profiling skills for dominant stalls, memory throughput, and instruction mix (never dump raw multi-MB traces into context).
 3. **Full-matrix confirmation**: Verify across the complete shape/dtype matrix, non-aligned tails, and clean un-instrumented builds (never report instrumented profile timings as final latency).

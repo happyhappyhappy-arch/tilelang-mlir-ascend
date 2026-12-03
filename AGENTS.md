@@ -4,16 +4,16 @@ Rules for developing [`tile-ai/tilelang-harness`](https://github.com/tile-ai/til
 
 ## Architecture Boundaries
 
-The npm command `tilelang-harness` manages skills and dispatches the offline `kb`, `profile` and `roofline` operations. The Python core uses the standard library. Native operator scripts and pytest import `tilelang_harness.bench` for evaluation. See [the architecture](docs/architecture.md).
+The npm command `tilelang-harness` manages skills and dispatches the offline `kb`, `roofline` and `promote` operations. The Python core uses the standard library. Native operator scripts and pytest import `tilelang_harness.bench` for evaluation. See [the architecture](docs/architecture.md).
 
-Hardware packs implement independent runtime, parser and hardware catalog roles. Keep the core independent of optional Autopilot orchestration. Install Autopilot with `--with-autopilot`. Keep the shared workflow skills concise and backend agnostic.
+Hardware packs implement independent runtime and hardware catalog roles. Keep the core independent of optional Autopilot orchestration. Install Autopilot with `--with-autopilot`. Keep the shared workflow skills concise and backend agnostic.
 
 ## Zero-Vendor-Leakage & Target Isolation
 
 - `python/tilelang_harness/` and shared `knowledge/` MUST contain **zero** vendor SDK imports, hardware peak tables, or vendor-specific assumptions.
-- All backend adapters, hardware catalogs, profilers, target skills, examples, and micro-architecture cards live inside `targets/<name>/` and are discovered declaratively via `targets/<name>/target.json`.
+- All backend adapters, hardware catalogs, target skills, examples, and micro-architecture cards live inside `targets/<name>/` and are discovered declaratively via `targets/<name>/target.json`.
 - Target adapters MUST lazy-import vendor SDKs inside methods so discovery and CPU-only CI always succeed.
-- Keep unverified targets as `"status": "placeholder"` (`targets/cuda/`, `targets/rocm/`)—never ship speculative parsers or unverified hardware peaks.
+- Keep unverified targets as `"status": "placeholder"` (`targets/cuda/`, `targets/rocm/`)—never ship speculative adapters or unverified hardware peaks.
 
 ## Runtime Root & Repository Hygiene
 

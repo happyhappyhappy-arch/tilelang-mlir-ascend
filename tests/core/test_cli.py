@@ -14,7 +14,6 @@ PYTHON = Path(__file__).resolve().parents[2] / "python"
 
 @pytest.mark.parametrize("subprocess_mode", [False, True], ids=["cli.main", "python-m"])
 @pytest.mark.parametrize("verb, flags, key", [
-    ("profile", ["--path", "OpBasicInfo.csv"], "rows"),
     ("roofline", ["--device", "ascend950dt-32", "--ops", "1", "--bytes-moved", "0",
                   "--duration-ms", "1", "--dtype", "fp16"], "arithmetic_intensity"),
     ("kb", [], "paths"),
@@ -22,7 +21,6 @@ PYTHON = Path(__file__).resolve().parents[2] / "python"
 def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, flags, key):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
-    Path("OpBasicInfo.csv").write_text("op\nexample\n")
     argv = [verb, "--target", "ascend", "--project", "suite", "--run", verb, *flags]
     if subprocess_mode:
         run = subprocess.run([sys.executable, "-m", "tilelang_harness", *argv],
@@ -48,7 +46,7 @@ def test_cli_operations(tmp_path, monkeypatch, capsys, subprocess_mode, verb, fl
 @pytest.mark.parametrize("flag", ["--project", "--run"])
 def test_invalid_scope_prevents_execution(flag, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    args = ["profile", "--target", "ascend", "--path", "missing"]
+    args = ["kb", "--target", "ascend"]
     assert cli.main(args + [flag, "../escape", "--history", "explicit"]) == 1
     envelope = json.loads(capsys.readouterr().out)
     assert not envelope["ok"] and f"invalid {flag[2:]}" in envelope["error"]
@@ -75,7 +73,10 @@ def test_history_switches_and_write_failure(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("target", ["cuda", "rocm", "unknown-slot"])
-@pytest.mark.parametrize("args", [["profile", "--path", "missing"], ["kb"]])
+@pytest.mark.parametrize("args", [
+    ["roofline", "--device", "x", "--ops", "1", "--bytes-moved", "1", "--duration-ms", "1"],
+    ["kb"],
+])
 def test_target_errors_and_exit_codes(tmp_path, target, args, capsys):
     history = tmp_path / "log"
     assert cli.main([*args, "--target", target, "--history", str(history)]) == 1

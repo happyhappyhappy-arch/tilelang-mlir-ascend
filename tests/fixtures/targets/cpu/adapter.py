@@ -30,4 +30,4 @@ class Runtime:
 
 
 def create_plugin(manifest):
-    return SimpleNamespace(name=manifest.name, manifest=manifest, runtime=Runtime(), parser=None, hardware=None)
+    return SimpleNamespace(name=manifest.name, manifest=manifest, runtime=Runtime(), hardware=None)

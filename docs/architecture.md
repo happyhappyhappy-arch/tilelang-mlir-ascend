@@ -47,7 +47,7 @@ As shown in Figure 1, TileLang Harness is organized into four clean, top-down ar
 | --- | --- | --- | --- |
 | **Workflow & Guidance** | Distributes **Standard Mode** (default light 4-stage workflow) and optional **Autopilot Mode** (strict full-node orchestration) to Coding Agent hosts on demand | Node.js >= 18 (installation, lifecycle and CLI dispatch) | Section 3 |
 | **Harness Core** | Target-agnostic engineering infrastructure supporting the workflow, centered on the Anti-Drift Gate Hub: kernel bench helper & template, pure-CPU offline CLI, pluggable knowledge module, and isolated runtime root | Pure Python >= 3.10 stdlib for core & offline CLI; `bench` runs in target operator Python env | Section 4 |
-| **Hardware Abstraction** | Standardizes declarative backend discovery, device runtime primitives (sync, flush, clocks, timing, capture, fallback check), offline profile parsing, and hardware catalogs—guaranteeing zero vendor coupling in Harness Core | Pure Python >= 3.10 stdlib | Section 5 |
+| **Hardware Abstraction** | Standardizes declarative backend discovery, device runtime primitives (sync, flush, clocks, timing, capture, fallback check), and hardware catalogs—guaranteeing zero vendor coupling in Harness Core | Pure Python >= 3.10 stdlib | Section 5 |
 | **Hardware Backends** | Independently evolved accelerator packs under `targets/<name>/` (`ascend` active reference pack, `cuda` and `rocm` community placeholder slots, `_template` onboarding scaffold) | Zero dependencies during discovery; lazy vendor SDK imports inside runtime primitives | Section 5 |
 
 ---
@@ -70,7 +70,7 @@ Kernel development from scoping to delivery naturally follows the four logical s
 3. **Stage 3 · Iterate (Fast Attribution ↔ Edit ↔ Eval Loop)**
    - **Anchor & Hypothesize**: Compute compute/memory ceilings with offline `roofline`, optionally consult `kb` for known bottleneck patterns and falsified traps, and form a minimal falsifiable hypothesis;
    - **Edit & Benchmark In-Process**: Modify the candidate kernel and run the operator benchmark script, automatically passing through exam-hash verification, full accuracy gating, and paired timing with structured logging;
-   - **Offline Attribution**: When measured latency lags the target, trigger raw profiler capture from the same benchmark entry point and inspect compact source-line bottlenecks via offline `profile`, then proceed to the next iteration.
+   - **Offline Attribution**: When measured latency lags the target, trigger raw profiler capture from the same benchmark entry point and inspect compact native summary tables or use the target's dedicated profiling skill (without loading large raw trace dumps into context), then proceed to the next iteration.
 4. **Stage 4 · Deliver & Distill (Full Verification & Optional Distillation)**
    - Re-verify across the complete required case matrix and report every case honestly—including regressions slower than baseline, accuracy margins, hardware/toolchain scope, and reproduction commands;
    - Optionally distill reusable micro-architecture patterns or falsified anti-patterns back into the configured knowledge backend via `kb`.
@@ -124,13 +124,13 @@ For a diagnostic subset, validate every selected case before paired timing or ca
 
 ### 4.2 Pure-CPU Offline Analysis CLI (`tilelang-harness`)
 
-Stateless offline tools powering Stage 3 bottleneck attribution and Stage 4 knowledge distillation. All deterministic analysis and knowledge tasks that do not require an accelerator converge into **3 pure Python >= 3.10 stdlib CLI subcommands** sharing one canonical JSON envelope `{"operation", "target", "ok", "result", "error"}`:
+Stateless offline tools powering Stage 3 bottleneck grounding, deferred promotion, and Stage 4 knowledge distillation. All deterministic analysis and knowledge tasks that do not require an accelerator converge into **3 pure Python >= 3.10 stdlib CLI subcommands** sharing one canonical JSON envelope `{"operation", "target", "ok", "result", "error"}`:
 
 | Command | Logical Role | Input / Output Contract | Hardware-Agnostic Boundary |
 | --- | --- | --- | --- |
 | **`tilelang-harness roofline`** | Deterministic performance ceiling modeling & efficiency calculation | Inputs: target backend, device ID, compute engine type, effective/actual op counts, memory bytes across hierarchy levels, measured duration<br>Outputs: compute/memory ceilings, arithmetic intensity, MFU, BWU, and bound classification | Modeling math is generic; device SKUs, valid engine sets, and hardware peaks live exclusively in `targets/<name>/hardware/` |
-| **`tilelang-harness profile`** | Offline parsing & bounded attribution of large raw profiler artifacts | Inputs: target backend, raw profiler directory/file from benchmark capture, view selector (e.g., overview, stage breakdown, cross-core balance, stall attribution, source-line mapping), pagination limits<br>Outputs: bounded, paginated structured bottleneck summary JSON | Core defines only the pagination and summary contract; all vendor trace formats, hardware counters, and parsers live inside `targets/<name>/` |
 | **`tilelang-harness kb`** | Knowledge search, retrieval, and post-run distillation | Inputs: target backend, query / card ID / distilled entry, optional backend selector, result limit<br>Outputs: ranked summaries, full card contents, or write receipt | Decoupled from storage and retrieval engines via `KnowledgeBackend` (Section 4.3) |
+| **`tilelang-harness promote`** | Deferred promotion of a verified evaluation record | Inputs: project root, run ID, optional record index<br>Outputs: promotion status and updated `best.json` / `group_best.json` | Operates purely on normalized history records produced by `tilelang_harness.bench` |
 
 > **Scope Boundary**: Offline analysis and knowledge tools in this repository remain **CLI and Python-library first**; this repository does not host a local offline replay-sandbox MCP server. Standalone offline benchmark repositories that require read-only sandbox wrapping can wrap the same underlying core functions directly.
 
@@ -181,16 +181,16 @@ Each accelerator backend lives in an isolated directory `targets/<slug>/` and re
 - **Role-Scoped Lazy Loading**: Backend adapters load only when explicitly selected for an `active` backend, and every vendor SDK import is strictly deferred inside device runtime primitives;
 - **Honest Placeholders**: Selecting a `placeholder` backend fails early with an actionable message pointing to the onboarding guide—never silently falling back or fabricating metrics.
 
-### 5.2 Three Orthogonal Hardware Abstraction Interfaces
+### 5.2 Two Orthogonal Hardware Abstraction Interfaces
 
-To ensure pure-CPU offline tools never trigger device SDK dependencies, the Hardware Abstraction Layer cleanly partitions hardware behavior into three single-responsibility interfaces:
+To ensure pure-CPU offline tools never trigger device SDK dependencies, the Hardware Abstraction Layer cleanly partitions hardware behavior into two single-responsibility interfaces:
 
 1. **Device Runtime Hooks (`DeviceRuntimeHooks`, in-process, called by `tilelang_harness.bench`)**
    - Environment probe (device/driver/toolchain readiness), device synchronization, cache flush, clock sampling, high-precision timing, raw profiler capture, and target-specific forbidden-fallback checks.
-2. **Offline Profile Parser (`ProfileParser`, pure-CPU offline, called by `tilelang-harness profile`)**
-   - Lists supported analysis views for a captured artifact directory and returns bounded, paginated overview, stage breakdown, load balance, and source-line attribution summaries.
-3. **Hardware Catalog (`HardwareCatalog`, pure-CPU offline, called by `tilelang-harness roofline`)**
+2. **Hardware Catalog (`HardwareCatalog`, pure-CPU offline, called by `tilelang-harness roofline`)**
    - Provides device SKU enumeration, device peak specifications (compute engines, on-chip/off-chip memory hierarchy bandwidths and peak throughput), and conditional roofline evaluation.
+
+Deep profiler analysis and source-line attribution are intentionally kept outside Core SPI and delivered via target-specific profiling skills (e.g., `targets/<name>/skills/`), avoiding fragile re-parsing of fast-evolving vendor profiler schemas inside Harness Core.
 
 ### 5.3 Hardware Backend Support Matrix
 
@@ -198,7 +198,7 @@ Because TileLang compiles for heterogeneous accelerators, this repository includ
 
 | Backend Directory | Status | Role & Scope |
 | --- | --- | --- |
-| `targets/ascend` | **Active** | Fully integrated reference hardware pack encapsulating device runtime hooks, hardware peak catalog, offline profile parser, micro-architecture knowledge cards, target skills, and kernel examples |
+| `targets/ascend` | **Active** | Fully integrated reference hardware pack encapsulating device runtime hooks, hardware peak catalog, micro-architecture knowledge cards, target profiling/authoring skills, and kernel examples |
 | `targets/cuda` | **Placeholder** | Open community slot ready for hardware-verified contribution against the Hardware Abstraction Layer |
 | `targets/rocm` | **Placeholder** | Open community slot ready for hardware-verified contribution against the Hardware Abstraction Layer |
 | `targets/_template` | **Scaffold** | Standard new-backend scaffold and interface contract template (excluded from runtime discovery) |

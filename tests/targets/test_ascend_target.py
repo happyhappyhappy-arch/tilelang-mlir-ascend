@@ -1,4 +1,3 @@
-import gzip
 import json
 import math
 import os
@@ -26,10 +25,10 @@ def plugin():
 
 def test_spi_and_lazy_load(plugin):
     for obj, protocol in [(plugin, spi.TargetPlugin), (plugin.hardware, spi.HardwareCatalog),
-                          (plugin.runtime, spi.DeviceRuntimeHooks), (plugin.parser, spi.ProfileParser)]:
+                          (plugin.runtime, spi.DeviceRuntimeHooks)]:
         assert isinstance(obj, protocol)
     assert plugin.manifest.root == PACK and plugin.name == "ascend"
-    assert set(plugin.manifest.capabilities) == {"runtime", "profile_parse", "roofline", "knowledge"}
+    assert set(plugin.manifest.capabilities) == {"runtime", "roofline", "knowledge"}
     probe = """
 import sys
 from tilelang_harness import spi
@@ -110,117 +109,6 @@ def test_roofline_boundaries(plugin):
             roofline(**{**args, **patch})
 
 
-def event(name, pipe, ts, dur=0, *, core="core0", **args):
-    return dict(ph="X", pid=core, tid=pipe, ts=ts, dur=dur, name=name, args=args)
-
-
-def test_msprof_tables_and_directory(plugin, tmp_path):
-    run = tmp_path / "OPPROF_0"
-    run.mkdir()
-    tables = {"OpBasicInfo": ("Op Name", "Task Duration(us)", "matmul,packed", "2.0"),
-              "PipeUtilization": ("block_id", "aic_cube_ratio", "0", "0.80"),
-              "L2Cache": ("block_id", "aic_read_hit_rate(%)", "1", "90"),
-              "ArithmeticUtilization": ("block_id", "aiv_vec_ratio", "1", "NA")}
-    expected = {}
-    for name, (col1, col2, value1, value2) in tables.items():
-        path = run / f"{name}.csv"
-        # The vendor exporter writes a BOM and may leave a trailing delimiter.
-        end = "," if name != "L2Cache" else ""
-        path.write_text(f'{col1},{col2}{end}\n"{value1}",{value2}{end}\n', encoding="utf-8-sig")
-        row = plugin.parser.parse_trace(path)
-        assert row == {"backend": "ascend", "source": str(path), "kind": "msprof_csv", "table": name,
-                       "rows": [{col1: value1, col2: value2}]}
-        expected[path.name] = row
-    trace = run / "trace.json"
-    trace.write_text(json.dumps([event("Region1", "VECTOR", 0, 1)]))
-    expected[trace.name] = plugin.parser.parse_trace(trace)
-    for directory in (tmp_path, run):
-        assert plugin.parser.parse_trace(directory) == {
-            "backend": "ascend", "kind": "msprof_directory", "source": str(directory), "files": expected}
-    (tmp_path / "OPPROF_1").mkdir()
-    with pytest.raises(ValueError, match="multiple"):
-        plugin.parser.parse_trace(tmp_path)
-
-
-@pytest.mark.parametrize("compressed", [False, True])
-def test_mark_stamp(plugin, tmp_path, compressed):
-    events = [event("CUBE", "CUBE", 1, 3), event("CUBE", "CUBE", 2, 4),
-              event("CUBE", "CUBE", 2, 1, core="core1"),
-              event("Region3", "SCALAR", 0, 1), event("Region3", "CUBE", 1, 3),
-              event("Region3", "SCALAR", 10, 1), event("Region3", "CUBE", 13, 5),
-              event("MarkStamp7", "SCALAR", 8), event("MarkStamp7", "SCALAR", 5),
-              event("MarkStamp7", "SCALAR", 60, core="core1"),
-              event("MarkStamp1027", "MTE2", 0), event("MarkStamp3075", "MTE2", 2, core="core1")]
-    raw = json.dumps(events if compressed else {"traceEvents": events}).encode()
-    path = tmp_path / ("trace.json.gz" if compressed else "trace.json")
-    path.write_bytes(gzip.compress(raw) if compressed else raw)
-    r = plugin.parser.parse_trace(path)
-    assert r["kind"] == "mark_stamp" and r["backend"] == "ascend" and r["source"] == str(path)
-    assert r["pipe_busy_summary"]["CUBE"] == {"cores_seen": 2, "mean_busy_us": 3, "min_busy_us": 1,
-                                              "max_busy_us": 5}
-    assert r["regions"] == [{"tag": 3, "name": "Region3", "exec_pipe": "CUBE", "count": 2,
-                              "total_us": 8, "mean_us": 4, "issue_to_exec_lag_mean_us": 2}]
-    assert r["point_markers"] == [{"name": "MarkStamp7", "tag": 7, "pipe": "SCALAR", "count": 3,
-                                    "mean_stride_us": 3}]
-    assert any("MTE pipe barrier" in w for w in r["warnings"])
-    assert any("Unbalanced start/stop" in w for w in r["warnings"])
-
-
-def test_instr_timeline(plugin, tmp_path):
-    trace = tmp_path / "trace.json"
-    header = "include/sync.h:4"
-    events = [event("WAIT_FLAG", "MTE2", 0, 1, code=f"{header}\nkernel.asc:8"),
-              event("WAIT_FLAG", "MTE2", 2, 3, core="core1", code=f"kernel.asc:8\n{header}"),
-              event("WAIT_FLAG", "MTE2", 7, 1, code="kernel.asc:9"),
-              event("BARRIER", "SCALAR", 1, 1), event("SYNC_ALL", "SCALAR", 3, 2),
-              event("MMAD", "CUBE", 2, 7, code="matmul.asc:13"), event("SET_FLAG", "CUBE", 9, 1)]
-    trace.write_text(json.dumps(events))
-    r = plugin.parser.parse_trace(trace)
-    assert r["kind"] == "instr_timeline" and r["total_wait_us"] == 8
-    assert len(r["top_waits"]) == 4 and r["top_waits"][0] == {
-        "name": "WAIT_FLAG", "pipe": "MTE2", "source_loc": "kernel.asc:8", "count": 2,
-        "total_us": 4, "mean_us": 2, "share_of_total_wait_pct": 50}
-    assert [row["source_loc"] for row in r["top_execs"]] == ["matmul.asc:13"]
-    trace.write_text(json.dumps([*events, event("Region4", "CUBE", "2", "7")]))
-    mixed = plugin.parser.parse_trace(trace)
-    assert mixed["kind"] == "mixed_timeline" and mixed["top_waits"] == r["top_waits"]
-    assert mixed["regions"][0]["total_us"] == 7 and mixed["top_execs"] == r["top_execs"]
-
-
-def test_bad_profiles(plugin, tmp_path):
-    parse = plugin.parser.parse_trace
-    with pytest.raises(FileNotFoundError):
-        parse(tmp_path / "missing.json")
-    with pytest.raises(ValueError):
-        parse(tmp_path)
-    for name, data in (("bad.txt", b"text"), ("trace.json.gz", b"not gzip"),
-                       ("trace.json", b"{"), ("trace.json", b"{}"), ("trace.json", b"[null]"),
-                       ("trace.json", b'[{"ph":"X","name":"MMAD","dur":1}]'),
-                       ("PipeUtilization.csv", b""), ("PipeUtilization.csv", b"a,b\n1,2,3"),
-                       ("L2Cache.csv", b'a,b\n"unclosed,0')):
-        path = tmp_path / name
-        path.write_bytes(data)
-        with pytest.raises(ValueError):
-            parse(path)
-
-
-def test_offline_pages(plugin, tmp_path):
-    path = tmp_path / "L2Cache.csv"
-    path.write_text("index\n" + "\n".join(str(i) for i in range(25)))
-    assert plugin.parser.list_views(path) == ["summary", "L2Cache"]
-    assert plugin.parser.parse(path, view="L2Cache", offset=20, limit=2)["rows"] == [
-        {"index": "20"}, {"index": "21"}]
-
-
-def test_bench_capture_directory(plugin, tmp_path):
-    capture = tmp_path / "profile" / ("a" * 32) / "0"
-    capture.mkdir(parents=True)
-    (capture / "trace.json").write_text(json.dumps([event("MMAD", "CUBE", 0, 7, code="k.asc:1")]))
-    page = plugin.parser.parse(tmp_path / "profile", view="instr_timeline")
-    assert page["rows"][0]["value"]["name"] == "MMAD"
-    assert page["rows"][0]["file"].endswith("0/trace.json")
-
-
 def test_measurement_hooks(plugin):
     calls, ticks = [], iter([0, .125, 1, 1.25])
     sync = lambda: calls.append("sync")
@@ -255,7 +143,7 @@ def test_runtime_capture(plugin, monkeypatch, tmp_path):
 
     def export(path):
         calls.append("export")
-        Path(path).write_text(json.dumps([event("MatMul", 1, "0", "5")]))
+        Path(path).write_text(json.dumps([{"ph": "X", "pid": "core0", "tid": 1, "ts": "0", "dur": "5", "name": "MatMul"}]))
 
     @contextmanager
     def profile(*, activities):
@@ -269,9 +157,9 @@ def test_runtime_capture(plugin, monkeypatch, tmp_path):
         profiler=SimpleNamespace(profile=profile, ProfilerActivity=SimpleNamespace(NPU="NPU")),
     )
     monkeypatch.setitem(sys.modules, "torch_npu", runtime)
-    report = plugin.parser.parse_trace(plugin.runtime.capture_profile(lambda: calls.append("fn"), tmp_path))
+    trace_path = plugin.runtime.capture_profile(lambda: calls.append("fn"), tmp_path)
     assert calls == ["start", "fn", "sync", "stop", "export"]
-    assert report["kind"] == "chrome_trace" and Path(report["source"]).is_file()
+    assert trace_path.is_file() and json.loads(trace_path.read_text())[0]["name"] == "MatMul"
     calls.clear()
     measured = plugin.runtime.measure(lambda: calls.append("fn"), warmup=1, repeats=2)
     assert calls == ["fn", "sync", "fn", "sync", "fn", "sync"] and measured["min_ms"] >= 0
@@ -438,7 +326,7 @@ def test_profile_handler_and_fallback_categories(plugin, monkeypatch, tmp_path):
     assert launches == [1] * 4
 
 
-def test_schema_resilient_trace_pager_and_fallback_failure_preservation(plugin, monkeypatch, tmp_path):
+def test_fallback_failure_preservation(plugin, monkeypatch, tmp_path):
     hw_pid, cpu_pid = 153353664, 153353471
     metas = [
         {"ph": "M", "pid": hw_pid, "tid": 0, "name": "process_name", "args": {"name": "Ascend Hardware"}},
@@ -451,24 +339,7 @@ def test_schema_resilient_trace_pager_and_fallback_failure_preservation(plugin, 
          "name": "kda_recurrence_kernel", "args": {"Task Type": "KERNEL_AIVEC"}},
         {"ph": "X", "pid": hw_pid, "tid": 61, "ts": "160.0", "dur": 1.25,
          "name": "sdma_copy", "args": {"Task Type": "SDMA_SQE"}},
-        *[
-            {"ph": "X", "pid": hw_pid, "tid": 61, "ts": str(200 + i), "dur": float(i + 1),
-             "name": f"op_{i}", "args": {"Task Type": "FUTURE_CANN_ENGINE"}}
-            for i in range(10)
-        ],
     ]
-
-    trace_path = tmp_path / "trace.json"
-    trace_path.write_text(json.dumps(trace_events))
-    assert plugin.parser.list_views(trace_path) == ["summary", "events"]
-    summary = plugin.parser.parse(trace_path, view="summary")["rows"][0]
-    assert summary["complete_events"] == 12
-    # Summary caps preview to 5 longest events so large traces never blow up agent context.
-    assert len(summary["top_events"]) == 5
-    assert summary["top_events"][0]["name"] == "kda_recurrence_kernel"
-    page = plugin.parser.parse(trace_path, view="events", offset=1, limit=2)
-    assert page["total"] == 12 and len(page["rows"]) == 2
-    assert page["rows"][0]["name"] == "op_9" and page["rows"][0]["task_type"] == "FUTURE_CANN_ENGINE"
 
     current = [trace_events]
 
@@ -500,7 +371,7 @@ def test_schema_resilient_trace_pager_and_fallback_failure_preservation(plugin, 
         assert Path(res["trace"]).is_file() and Path(res["trace"]).parent == fail_dir
 
 
-def test_capture_preserves_any_csv_and_multi_case_views(plugin, monkeypatch, tmp_path):
+def test_capture_preserves_any_csv(plugin, monkeypatch, tmp_path):
     csv_body = "Name,Type,Duration(us)\nkda_dma_state_kernel,AI_VECTOR_CORE,25.27\n"
 
     def handler(directory):
@@ -531,8 +402,3 @@ def test_capture_preserves_any_csv_and_multi_case_views(plugin, monkeypatch, tmp
         trace = plugin.runtime.capture_profile(lambda: None, batch / idx)
         assert trace.is_file() and (batch / idx / "kernel_details.csv").is_file()
         assert (batch / idx / "future_table.csv").is_file()
-
-    views = plugin.parser.list_views(tmp_path / "profile")
-    assert set(views) == {"summary", "events", "0/kernel_details", "1/kernel_details", "0/future_table", "1/future_table"}
-    row = plugin.parser.parse(tmp_path / "profile", view="0/kernel_details")["rows"][0]
-    assert row["Name"] == "kda_dma_state_kernel" and row["Duration(us)"] == "25.27"

@@ -48,7 +48,7 @@ Keep **one public operator contract and independent oracle**, while avoiding the
 Native `bench` measures hardware Event elapsed time around `launch` (millisecond-fast, low overhead, schema-free across SDK versions). Choose your measurement boundary intentionally:
 
 - **End-to-end eager timing (default)**: Measure one invocation per Event pair when Python/host dispatch and kernel launch count matter to the caller (for example, catching a candidate that splits 1 fused kernel into 11 micro-kernels and regresses E2E latency by 3×).
-- **Micro-kernels & graph-captured paths**: When a `< ~50 µs` kernel is masked by host launch jitter, either capture a device graph / fixed inner loop inside `prepare` (documented in `spec.json` and identical for baseline and candidate) or pair fast Event runs with a **single `--profile` capture** and inspect the vendor profiler's native CSV summary (e.g. `kernel_details`) via `tilelang-harness profile` without loading raw `trace.json` into context.
+- **Micro-kernels & graph-captured paths**: When a `< ~50 µs` kernel is masked by host launch jitter, either capture a device graph / fixed inner loop inside `prepare` (documented in `spec.json` and identical for baseline and candidate) or pair fast Event runs with a **single `--profile` capture** and inspect the profiler's compact native summary tables (or target profiling skills) without loading large raw traces into context.
 
 **Diagnostic rule**: Whenever a candidate improves pure device kernel duration in `--profile` while E2E Event time rises or stays flat, the bottleneck is **host dispatch, launch count explosion, or wrapper overhead**—fuse stages before micro-tuning the kernel body.
 

@@ -131,19 +131,6 @@ def _clocks_verified(row):
     return bool(clocks) and all(c is not None for c in clocks)
 
 
-def _summarize_profile(target, capture_path):
-    try:
-        parser = load_target(target).parser
-        if parser is None:
-            return None
-        capture_dir = Path(capture_path).parent
-        page = parser.parse(capture_dir, view="summary")
-        rows = page.get("rows") or []
-        return rows if rows else None
-    except Exception:
-        return None
-
-
 def _accuracy(cases, impl, rows):
     for name, case in cases.items():
         rows[name] = {"accuracy": False}
@@ -415,9 +402,6 @@ def run_suite(*, project, target, cases, baseline, candidate, candidate_files,
                 directory.mkdir(parents=True, exist_ok=True)
                 capture = str(runtime.capture_profile(case.prepare(candidate), directory))
                 result["cases"][name]["profile"] = capture
-                summary = _summarize_profile(target, capture)
-                if summary is not None:
-                    result["cases"][name]["profile_summary"] = summary
                 result.setdefault("profiles", []).append(capture)
         with _locked(root):
             if frozen:

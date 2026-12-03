@@ -19,12 +19,6 @@ class DeviceRuntimeHooks(Protocol):
 
 
 @runtime_checkable
-class ProfileParser(Protocol):
-    def list_views(self, path: Path) -> list[str]: ...
-    def parse(self, path: Path, *, view="summary", limit=20, offset=0) -> dict: ...
-
-
-@runtime_checkable
 class HardwareCatalog(Protocol):
     def list_devices(self) -> list[str]: ...
 
@@ -42,5 +36,4 @@ class TargetPlugin(Protocol):
     name: str
     manifest: TargetManifest
     runtime: DeviceRuntimeHooks | None
-    parser: ProfileParser | None
     hardware: HardwareCatalog | None
