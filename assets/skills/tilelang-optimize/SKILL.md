@@ -7,6 +7,8 @@ description: Define, measure and optimize a TileLang kernel with a frozen exam a
 
 ## Define
 
+First check whether essential task boundaries are known from the user request or workspace: target backend/device, execution environment, functional semantics/reference, baseline to compare against, required shapes and dynamic axes, dtypes/layouts, tolerances, and output-buffer initialization semantics. When critical boundaries are missing, inspect the workspace for existing clues and **ask the user concise, structured clarifying questions before writing `spec.json` or code**—never silently invent unverified shapes, targets, or tolerances (only if the user declines to specify or the run is non-interactive may you proceed with explicit, labeled assumptions).
+
 Before freezing `.tilelang-harness/<project>/spec.json`, inspect how input shapes change the workload's **execution regime** (see `core/foundations/shape-regimes.md`): dominant bottleneck (launch, memory-BW, or compute), outer parallelism relative to compute units, operand/state reuse lifetime, and tail alignment.
 
 - **Regime organization (soft guidance)**: Keep one public API and independent oracle. If cases share a dispatch entry or closely related schedules, tag each case with a free-form `"group"` name in `spec.json` (any descriptive label, e.g. `"small_m"`, `"decode"`, `"prefill"`, `"tail"` — not restricted to fixed names). If 2+ regimes need fundamentally different algorithms or schedules, prefer **separate focused projects per regime** during exploration to avoid context switching and attention dilution, then assemble them behind a shape dispatcher in a unified integration exam.
