@@ -458,6 +458,7 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     const report = JSON.parse(doc.stdout);
     assert.equal(report.ok, true);
     assert.equal(report.installations.length, 2);
+    assert.ok(report.cli && report.cli.package_root && report.cli.fingerprint);
 
     // Ambiguous uninstall without --host fails safely when two layouts exist.
     const ambig = await runCliInProcess(['uninstall', '--workspace', tmp]);

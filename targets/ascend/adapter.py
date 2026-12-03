@@ -4,6 +4,7 @@ import csv
 import gzip
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import tempfile
 import time
 import zlib
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from pathlib import Path
@@ -30,6 +32,12 @@ _COMPUTE_ENGINES = {
     "cube", "vector", "mix_aic", "mix_aiv", "mix_aic_core", "mix_aiv_core",
     "kernel_aicore", "kernel_aivec", "kernel_aic", "kernel_aiv",
     "kernel_mix_aic", "kernel_mix_aiv",
+}
+_KNOWN_NON_COMPUTE_TASKS = {
+    "sdma_sqe", "pcie_dma_sqe", "pcie_dma", "dma", "sdma",
+    "event_record_sqe", "event_wait_sqe", "event_record", "event_wait",
+    "notify_record", "notify_wait", "memcpy_async", "dsa_sqe", "stars_common",
+    "hccl", "write_value",
 }
 
 
@@ -97,6 +105,9 @@ def _classify_hardware_trace(raw):
             complete.append(event)
 
     recognized_tasks = Counter()
+    known_non_compute_tasks = Counter()
+    unknown_hardware_tasks = Counter()
+    unknown_hardware_dur = Decimal(0)
     unrecognized_tasks = Counter()
     hardware_events = []
     spans = []
@@ -135,7 +146,14 @@ def _classify_hardware_trace(raw):
             by_kernel[(name, label)].append(dur)
         elif on_hw_process or task_type:
             label = task_type or category or name or "unknown"
+            dur_dec = _decimal_nonneg(event.get("dur")) or Decimal(0)
             unrecognized_tasks[label] += 1
+            norm_label = _norm_token(label)
+            if norm_label in _KNOWN_NON_COMPUTE_TASKS:
+                known_non_compute_tasks[label] += 1
+            elif "aicpu" not in norm_label and "ai_cpu" not in norm_label:
+                unknown_hardware_tasks[label] += 1
+                unknown_hardware_dur += dur_dec
 
     kernels = [
         {"name": name, "task_type": task_type, "count": len(durs),
@@ -155,6 +173,9 @@ def _classify_hardware_trace(raw):
         "complete": complete,
         "active_lanes": active_lanes,
         "recognized_tasks": dict(recognized_tasks),
+        "known_non_compute_tasks": dict(known_non_compute_tasks),
+        "unknown_hardware_tasks": dict(unknown_hardware_tasks),
+        "unknown_hardware_us": float(unknown_hardware_dur),
         "unrecognized_tasks": dict(unrecognized_tasks),
         "hardware_kernels": kernels,
         "hardware_events": hardware_events,
@@ -424,6 +445,9 @@ def _chrome_trace(raw):
             device_kernel_sum_us=hw["device_kernel_sum_us"],
             device_kernel_busy_us=hw["device_kernel_busy_us"],
             recognized_tasks=hw["recognized_tasks"],
+            known_non_compute_tasks=hw["known_non_compute_tasks"],
+            unknown_hardware_tasks=hw["unknown_hardware_tasks"],
+            unknown_hardware_us=hw["unknown_hardware_us"],
             unrecognized_tasks=hw["unrecognized_tasks"],
             hardware_kernels=hw["hardware_kernels"],
             hardware_events=hw["hardware_events"],
@@ -518,7 +542,8 @@ class AscendProfileBackend:
             data = self.parse_trace(artifact)
             summary = {"file": source, "kind": data["kind"]}
             for key in ("complete_events", "total_wait_us", "device_kernel_count", "device_kernel_sum_us",
-                        "device_kernel_busy_us", "recognized_tasks", "unrecognized_tasks", "clock_mhz"):
+                        "device_kernel_busy_us", "recognized_tasks", "known_non_compute_tasks",
+                        "unknown_hardware_tasks", "unknown_hardware_us", "unrecognized_tasks", "clock_mhz"):
                 if key in data:
                     summary[key] = data[key]
             views["summary"].append(summary)
@@ -710,14 +735,204 @@ class AscendRuntime(AscendMeasurementBackend, AscendTargetVerifier):
         except (RuntimeError, NotImplementedError):
             return None
 
-    def time_device_kernel(self, fn):
+    def _accepts_kwarg(self, fn, name):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _resolve_analyse_fn(self, profiler):
+        fn = getattr(profiler, "analyse", None)
+        if callable(fn):
+            return fn
+        sub = getattr(profiler, "profiler", None)
+        fn = getattr(sub, "analyse", None)
+        if callable(fn):
+            return fn
+        try:
+            mod = importlib.import_module("torch_npu.profiler.profiler")
+            fn = getattr(mod, "analyse", None)
+            if callable(fn):
+                return fn
+        except Exception:
+            pass
+        return None
+
+    def _build_profiler_options(self, profiler, stage, *, analyse_flag=True):
+        options = {"activities": [profiler.ProfilerActivity.NPU]}
+        handler = getattr(profiler, "tensorboard_trace_handler", None)
+        if callable(handler):
+            if not analyse_flag and self._accepts_kwarg(handler, "analyse_flag"):
+                options["on_trace_ready"] = handler(stage, analyse_flag=False)
+            else:
+                options["on_trace_ready"] = handler(stage)
+        if self._accepts_kwarg(profiler.profile, "schedule") and callable(getattr(profiler, "schedule", None)):
+            options["schedule"] = profiler.schedule(wait=0, warmup=0, active=1, repeat=1)
+        if (self._accepts_kwarg(profiler.profile, "experimental_config")
+                and callable(getattr(profiler, "_ExperimentalConfig", None))):
+            exp_kwargs = {}
+            exp_cls = profiler._ExperimentalConfig
+            level_enum = getattr(profiler, "ProfilerLevel", None)
+            if level_enum is not None and hasattr(level_enum, "Level0") and self._accepts_kwarg(exp_cls, "profiler_level"):
+                exp_kwargs["profiler_level"] = level_enum.Level0
+            aic_enum = getattr(profiler, "AiCMetrics", None)
+            if aic_enum is not None and hasattr(aic_enum, "AiCoreNone") and self._accepts_kwarg(exp_cls, "aic_metrics"):
+                exp_kwargs["aic_metrics"] = aic_enum.AiCoreNone
+            export_enum = getattr(profiler, "ExportType", None)
+            if export_enum is not None and hasattr(export_enum, "Text") and self._accepts_kwarg(exp_cls, "export_type"):
+                exp_kwargs["export_type"] = [export_enum.Text]
+            if self._accepts_kwarg(exp_cls, "data_simplification"):
+                exp_kwargs["data_simplification"] = True
+            if exp_kwargs:
+                try:
+                    options["experimental_config"] = exp_cls(**exp_kwargs)
+                except Exception:
+                    pass
+        return options
+
+    def _extract_stage_artifacts(self, stage, out, prof=None):
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        trace = out / "trace.json"
+        traces = [p for p in Path(stage).rglob("*.json") if p.name in {"trace_view.json", "trace.json"}]
+        if not traces and prof is not None and callable(getattr(prof, "export_chrome_trace", None)):
+            direct = Path(stage) / "export.json"
+            prof.export_chrome_trace(str(direct))
+            traces = [direct] if direct.is_file() else []
+        if len(traces) != 1 or not traces[0].stat().st_size:
+            raise RuntimeError("profiler did not produce one nonempty Chrome trace")
+        traces[0].replace(trace)
+        csvs = [p for p in Path(stage).rglob("kernel_details.csv") if p.is_file() and p.stat().st_size]
+        if len(csvs) == 1:
+            csvs[0].replace(out / "kernel_details.csv")
+        return trace
+
+    def _classify_and_build_fallback(self, raw, *, output_dir=None, failure_dir=None):
+        info = _classify_hardware_trace(raw)
+        fallback = self.check_no_aicpu_fallback([info["complete"], info["active_lanes"]])
+        diag = {
+            "recognized_tasks": info["recognized_tasks"],
+            "known_non_compute_tasks": info["known_non_compute_tasks"],
+            "unknown_hardware_tasks": info["unknown_hardware_tasks"],
+            "unknown_hardware_us": info["unknown_hardware_us"],
+            "unrecognized_tasks": info["unrecognized_tasks"],
+            "kernel_count": info["device_kernel_count"],
+            "kernel_sum_us": info["device_kernel_sum_us"],
+            "kernel_busy_us": info["device_kernel_busy_us"],
+            "kernels": info["hardware_kernels"][:20],
+        }
+        if not fallback["ok"]:
+            saved = self._persist_failure_artifacts(output_dir, failure_dir) if output_dir else None
+            return info, {**fallback, **diag, **({"trace": saved} if saved else {})}
+        if info["device_kernel_count"] > 0:
+            return info, {**fallback, **diag}
+        saved = self._persist_failure_artifacts(output_dir, failure_dir) if output_dir else None
+        return info, {
+            "ok": False, "reason": "missing device kernel events", **diag,
+            **({"trace": saved} if saved else {}),
+        }
+
+    def _build_device_kernel_sample(self, trace_path, *, save_dir=None, failure_dir=None):
+        raw = json.loads(Path(trace_path).read_text(encoding="utf-8-sig"))
+        info, fallback = self._classify_and_build_fallback(
+            raw, output_dir=Path(trace_path).parent, failure_dir=failure_dir,
+        )
+        saved_trace = None
+        if save_dir is not None:
+            saved_trace = self._persist_failure_artifacts(Path(trace_path).parent, save_dir)
+        busy_us = info["device_kernel_busy_us"]
+        return {
+            "duration_ms": (busy_us / 1000.0) if (info["device_kernel_count"] and busy_us > 0) else None,
+            "busy_us": busy_us,
+            "sum_us": info["device_kernel_sum_us"],
+            "kernel_count": info["device_kernel_count"],
+            "kernels": info["hardware_kernels"][:20],
+            "recognized_tasks": info["recognized_tasks"],
+            "known_non_compute_tasks": info["known_non_compute_tasks"],
+            "unknown_hardware_tasks": info["unknown_hardware_tasks"],
+            "unknown_hardware_us": info["unknown_hardware_us"],
+            "unrecognized_tasks": info["unrecognized_tasks"],
+            "clock_mhz": info["clock_mhz"]["median"] if info["clock_mhz"] else None,
+            "fallback": fallback,
+            **({"trace": saved_trace} if saved_trace else {}),
+        }
+
+    def measure_device_kernel(self, fn, *, save_dir=None, failure_dir=None, allow_invalid=False):
         with tempfile.TemporaryDirectory() as output:
             trace = self.capture_profile(fn, Path(output))
-            raw = json.loads(trace.read_text(encoding="utf-8-sig"))
-        info = _classify_hardware_trace(raw)
-        if not info["device_kernel_count"] or info["device_kernel_busy_us"] <= 0:
+            sample = self._build_device_kernel_sample(trace, save_dir=save_dir, failure_dir=failure_dir)
+        if not allow_invalid and sample["duration_ms"] is None:
             raise ValueError("no positive-duration device kernel events observed")
-        return info["device_kernel_busy_us"] / 1000.0
+        return sample
+
+    def measure_device_kernel_batch(self, specs, *, allow_invalid=False):
+        """Capture multiple samples back-to-back on NPU, then parse offline in parallel when supported."""
+        if not specs:
+            return []
+        use_deferred = "capture_profile" not in self.__dict__
+        if use_deferred:
+            try:
+                runtime = _runtime()
+                profiler = runtime.profiler
+                handler = getattr(profiler, "tensorboard_trace_handler", None)
+                analyse_fn = self._resolve_analyse_fn(profiler)
+                use_deferred = (
+                    callable(handler)
+                    and self._accepts_kwarg(handler, "analyse_flag")
+                    and callable(analyse_fn)
+                )
+            except Exception:
+                use_deferred = False
+
+        if not use_deferred:
+            results = []
+            for spec in specs:
+                if callable(spec.get("before")):
+                    spec["before"]()
+                results.append(self.measure_device_kernel(
+                    spec["fn"], save_dir=spec.get("save_dir"), failure_dir=spec.get("failure_dir"),
+                    allow_invalid=allow_invalid,
+                ))
+            return results
+
+        with tempfile.TemporaryDirectory(prefix="ascend_batch_prof_") as batch_root:
+            batch_path = Path(batch_root)
+            stages = []
+            # Phase 1: fast back-to-back NPU capture (no blocking CANN parse between samples).
+            for index, spec in enumerate(specs):
+                if callable(spec.get("before")):
+                    spec["before"]()
+                stage = batch_path / f"stage_{index}"
+                stage.mkdir(parents=True, exist_ok=True)
+                options = self._build_profiler_options(profiler, str(stage), analyse_flag=False)
+                with profiler.profile(**options) as prof:
+                    spec["fn"]()
+                    runtime.npu.synchronize()
+                    if "schedule" in options and callable(getattr(prof, "step", None)):
+                        prof.step()
+                stages.append((stage, batch_path / f"out_{index}", spec))
+
+            # Phase 2: parallel offline CPU parsing across captured raw directories.
+            def _parse_one(item):
+                stage, out_dir, spec = item
+                analyse_fn(str(stage))
+                trace = self._extract_stage_artifacts(stage, out_dir)
+                sample = self._build_device_kernel_sample(
+                    trace, save_dir=spec.get("save_dir"), failure_dir=spec.get("failure_dir"),
+                )
+                if not allow_invalid and sample["duration_ms"] is None:
+                    raise ValueError("no positive-duration device kernel events observed")
+                return sample
+
+            workers = min(4, len(stages))
+            if workers <= 1:
+                return [_parse_one(item) for item in stages]
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                return list(pool.map(_parse_one, stages))
+
+    def time_device_kernel(self, fn):
+        return self.measure_device_kernel(fn)["duration_ms"]
 
     def _persist_failure_artifacts(self, output_dir, failure_dir):
         if failure_dir is None:
@@ -738,55 +953,24 @@ class AscendRuntime(AscendMeasurementBackend, AscendTargetVerifier):
         with tempfile.TemporaryDirectory() as output:
             trace = self.capture_profile(fn, Path(output))
             raw = json.loads(trace.read_text(encoding="utf-8-sig"))
-            info = _classify_hardware_trace(raw)
-            fallback = self.check_no_aicpu_fallback([info["complete"], info["active_lanes"]])
-            diag = {
-                "recognized_tasks": info["recognized_tasks"],
-                "unrecognized_tasks": info["unrecognized_tasks"],
-                "kernel_count": info["device_kernel_count"],
-                "kernel_sum_us": info["device_kernel_sum_us"],
-                "kernel_busy_us": info["device_kernel_busy_us"],
-                "kernels": info["hardware_kernels"][:20],
-            }
-            if not fallback["ok"]:
-                saved = self._persist_failure_artifacts(output, failure_dir)
-                return {**fallback, **diag, **({"trace": saved} if saved else {})}
-            if info["device_kernel_count"] > 0:
-                return {**fallback, **diag}
-            saved = self._persist_failure_artifacts(output, failure_dir)
-            return {
-                "ok": False, "reason": "missing device kernel events", **diag,
-                **({"trace": saved} if saved else {}),
-            }
+            _, report = self._classify_and_build_fallback(raw, output_dir=output, failure_dir=failure_dir)
+            return report
 
     def capture_profile(self, fn, output_dir):
         runtime = _runtime()
         out = Path(output_dir) if output_dir is not None else Path(tempfile.mkdtemp(prefix="ascend_profile_"))
         out.mkdir(parents=True, exist_ok=True)
-        trace = out / "trace.json"
         profiler = runtime.profiler
         # Both exporters write to a fresh directory so a failed or silent export
         # cannot return a trace from a previous capture.
         with tempfile.TemporaryDirectory(dir=out) as stage:
-            options = {"activities": [profiler.ProfilerActivity.NPU]}
-            handler = getattr(profiler, "tensorboard_trace_handler", None)
-            if callable(handler):
-                options["on_trace_ready"] = handler(stage)
+            options = self._build_profiler_options(profiler, stage, analyse_flag=True)
             with profiler.profile(**options) as prof:
                 fn()
                 runtime.npu.synchronize()
-            traces = [p for p in Path(stage).rglob("*.json") if p.name in {"trace_view.json", "trace.json"}]
-            if not traces and callable(getattr(prof, "export_chrome_trace", None)):
-                direct = Path(stage) / "export.json"
-                prof.export_chrome_trace(str(direct))
-                traces = [direct] if direct.is_file() else []
-            if len(traces) != 1 or not traces[0].stat().st_size:
-                raise RuntimeError("profiler did not produce one nonempty Chrome trace")
-            traces[0].replace(trace)
-            csvs = [p for p in Path(stage).rglob("kernel_details.csv") if p.is_file() and p.stat().st_size]
-            if len(csvs) == 1:
-                csvs[0].replace(out / "kernel_details.csv")
-        return trace
+                if "schedule" in options and callable(getattr(prof, "step", None)):
+                    prof.step()
+            return self._extract_stage_artifacts(stage, out, prof=prof)
 
 
 class AscendTargetPlugin:

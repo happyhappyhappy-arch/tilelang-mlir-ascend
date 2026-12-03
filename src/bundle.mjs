@@ -1386,6 +1386,54 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
   };
 }
 
+function computeRuntimeFingerprint(rootDir) {
+  const hash = crypto.createHash('sha256');
+  const probes = [
+    'package.json',
+    'python/tilelang_harness/bench/__init__.py',
+    'python/tilelang_harness/cli.py',
+    'targets/ascend/adapter.py',
+  ];
+  let matched = 0;
+  for (const rel of probes) {
+    const filePath = path.join(rootDir, rel);
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      hash.update(rel);
+      hash.update('\0');
+      hash.update(fs.readFileSync(filePath));
+      hash.update('\0');
+      matched += 1;
+    }
+  }
+  return matched > 0 ? hash.digest('hex').slice(0, 12) : null;
+}
+
+function resolvePathBinary(commandName = 'tilelang-harness', envPath = process.env.PATH || '') {
+  const candidates = process.platform === 'win32'
+    ? [`${commandName}.cmd`, `${commandName}.exe`, commandName]
+    : [commandName];
+  for (const dir of envPath.split(path.delimiter).filter(Boolean)) {
+    for (const candidate of candidates) {
+      const full = path.join(dir, candidate);
+      try {
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
+        if (process.platform !== 'win32') {
+          fs.accessSync(full, fs.constants.X_OK);
+        }
+        const real = fs.realpathSync(full);
+        return {
+          binary: full,
+          real_binary: real,
+          package_root: path.resolve(path.dirname(real), '..'),
+        };
+      } catch {
+        // Ignore unreadable or non-executable entries.
+      }
+    }
+  }
+  return null;
+}
+
 export function doctorWorkspace({
   workspace = '.',
   scope = 'local',
@@ -1400,6 +1448,18 @@ export function doctorWorkspace({
   const python = detectPython();
   const warnings = [];
   const issues = [];
+  const realPackageRoot = fs.existsSync(packageRoot) ? fs.realpathSync(packageRoot) : path.resolve(packageRoot);
+  const cliFingerprint = computeRuntimeFingerprint(realPackageRoot);
+  const pathEntry = resolvePathBinary();
+  const pathFingerprint = pathEntry ? computeRuntimeFingerprint(pathEntry.package_root) : null;
+  const pathMatchesCli = !pathEntry
+    || pathEntry.package_root === realPackageRoot
+    || (Boolean(cliFingerprint) && cliFingerprint === pathFingerprint);
+  if (pathEntry && !pathMatchesCli) {
+    warnings.push(
+      `PATH binary "${pathEntry.binary}" resolves to ${pathEntry.package_root} (fingerprint=${pathFingerprint || 'unknown'}), which differs from running CLI ${realPackageRoot} (fingerprint=${cliFingerprint || 'unknown'}); reinstall globally or invoke the intended CLI`,
+    );
+  }
 
   if (nodeMajor < 18) {
     issues.push(`Node.js >= 18 required (found ${process.versions.node})`);
@@ -1473,6 +1533,14 @@ export function doctorWorkspace({
     workspace: localRoot,
     home_dir: globalRoot,
     package: packageInfo,
+    cli: {
+      package_root: realPackageRoot,
+      fingerprint: cliFingerprint,
+      path_binary: pathEntry ? pathEntry.binary : null,
+      path_package_root: pathEntry ? pathEntry.package_root : null,
+      path_fingerprint: pathFingerprint,
+      path_matches_cli: pathMatchesCli,
+    },
     runtime: {
       platform: process.platform,
       node: process.versions.node,

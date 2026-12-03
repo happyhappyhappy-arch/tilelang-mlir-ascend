@@ -559,3 +559,90 @@ def test_capture_preserves_kernel_details_csv_and_multi_case_views(plugin, monke
     assert set(views) == {"summary", "hardware_kernels", "0/kernel_details", "1/kernel_details"}
     row = plugin.parser.parse(tmp_path / "profile", view="0/kernel_details")["rows"][0]
     assert row["Name"] == "kda_dma_state_kernel" and row["Duration(us)"] == "25.27"
+
+
+def test_three_bucket_unknown_hardware_tasks_and_deferred_batch_analyse(plugin, monkeypatch, tmp_path):
+    hw_pid, freq_pid = 100, 101
+    mixed_events = [
+        {"ph": "M", "pid": hw_pid, "tid": 0, "name": "process_name", "args": {"name": "Ascend Hardware"}},
+        {"ph": "M", "pid": freq_pid, "tid": 0, "name": "process_name", "args": {"name": "AI Core Freq"}},
+        {"ph": "C", "pid": freq_pid, "tid": 0, "ts": "10", "name": "AI Core Freq Die 0", "args": {"MHz": 1650}},
+        {"ph": "X", "pid": hw_pid, "tid": 1, "ts": "100.0", "dur": 50.557,
+         "name": "kda_kernel", "args": {"Task Type": "KERNEL_AIVEC"}},
+        {"ph": "X", "pid": hw_pid, "tid": 1, "ts": "160.0", "dur": 2.5,
+         "name": "sdma", "args": {"Task Type": "SDMA_SQE"}},
+        {"ph": "X", "pid": hw_pid, "tid": 1, "ts": "200.0", "dur": 100.0,
+         "name": "future_op", "args": {"Task Type": "UNKNOWN_ENGINE_FOR_TEST"}},
+    ]
+    trace_file = tmp_path / "mixed.json"
+    trace_file.write_text(json.dumps(mixed_events))
+    summary = plugin.parser.parse(trace_file, view="summary")["rows"][0]
+    assert summary["recognized_tasks"] == {"KERNEL_AIVEC": 1}
+    assert summary["known_non_compute_tasks"] == {"SDMA_SQE": 1}
+    assert summary["unknown_hardware_tasks"] == {"UNKNOWN_ENGINE_FOR_TEST": 1}
+    assert summary["unknown_hardware_us"] == pytest.approx(100.0)
+
+    # Verify deferred batch capture decouples fast NPU execution from offline analyse().
+    timeline = []
+
+    def handler(directory, analyse_flag=True):
+        def write(_prof):
+            timeline.append(("capture_raw", Path(directory).name, analyse_flag))
+            raw_dir = Path(directory) / "raw_ascend_pt"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            (raw_dir / "pending.flag").write_text("raw")
+        return write
+
+    def analyse(directory):
+        timeline.append(("analyse", Path(directory).name))
+        out = Path(directory) / "ASCEND_PROFILER_OUTPUT"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "trace_view.json").write_text(json.dumps(mixed_events))
+        (out / "kernel_details.csv").write_text("Name,Duration(us)\nkda_kernel,50.557\n")
+
+    class ProfCtx:
+        def __init__(self, *, activities, on_trace_ready, schedule=None, experimental_config=None):
+            assert activities == ["NPU"] and schedule == ("sched", 0, 0, 1, 1)
+            assert experimental_config == {"profiler_level": "L0", "aic_metrics": "NONE",
+                                           "export_type": ["TEXT"], "data_simplification": True}
+            self._ready = on_trace_ready
+
+        def step(self):
+            timeline.append(("step",))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._ready(self)
+
+    profiler = SimpleNamespace(
+        profile=ProfCtx,
+        tensorboard_trace_handler=handler,
+        analyse=analyse,
+        schedule=lambda *, wait, warmup, active, repeat: ("sched", wait, warmup, active, repeat),
+        _ExperimentalConfig=lambda **kw: kw,
+        ProfilerActivity=SimpleNamespace(NPU="NPU"),
+        ProfilerLevel=SimpleNamespace(Level0="L0"),
+        AiCMetrics=SimpleNamespace(AiCoreNone="NONE"),
+        ExportType=SimpleNamespace(Text="TEXT"),
+    )
+    npu = SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu, profiler=profiler))
+
+    rt = type(plugin.runtime)(catalog=plugin.hardware)
+    saved_dir = tmp_path / "saved_profile"
+    samples = rt.measure_device_kernel_batch([
+        {"fn": lambda: timeline.append(("run", 0)), "before": lambda: timeline.append(("before", 0)), "save_dir": saved_dir},
+        {"fn": lambda: timeline.append(("run", 1)), "before": lambda: timeline.append(("before", 1))},
+    ])
+    assert len(samples) == 2
+    # All raw NPU captures must complete BEFORE any offline analyse() begins.
+    capture_positions = [i for i, ev in enumerate(timeline) if ev[0] == "capture_raw"]
+    analyse_positions = [i for i, ev in enumerate(timeline) if ev[0] == "analyse"]
+    assert max(capture_positions) < min(analyse_positions)
+    assert samples[0]["duration_ms"] == pytest.approx(0.050557)
+    assert samples[0]["clock_mhz"] == 1650.0
+    assert samples[0]["unknown_hardware_tasks"] == {"UNKNOWN_ENGINE_FOR_TEST": 1}
+    assert samples[0]["unknown_hardware_us"] == pytest.approx(100.0)
+    assert (saved_dir / "trace.json").is_file() and (saved_dir / "kernel_details.csv").is_file()

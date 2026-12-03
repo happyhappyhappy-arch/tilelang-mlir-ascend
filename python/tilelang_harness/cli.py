@@ -6,6 +6,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from . import bench
 from .core import operations
 from .core.history import dumps_json
 
@@ -23,6 +24,11 @@ def main(argv=None):
         history.add_argument("--history", metavar="PATH")
         history.add_argument("--no-history", dest="history", action="store_const", const=None)
         verbs[name] = verb
+
+    promote = commands.add_parser("promote", argument_default=argparse.SUPPRESS)
+    promote.add_argument("--project", required=True, metavar="SLUG")
+    promote.add_argument("--run", required=True, metavar="SLUG")
+    promote.add_argument("--evaluation-id", metavar="ID")
 
     profile = verbs["profile"]
     profile.add_argument("--path", required=True)
@@ -49,6 +55,14 @@ def main(argv=None):
 
     arguments = vars(parser.parse_args(argv))
     name = arguments.pop("command")
+    if name == "promote":
+        try:
+            outcome = bench.promote_evaluation(**arguments)
+            print(dumps_json(dict(operation="promote", target=None, ok=True, result=outcome, error=None)))
+            return 0
+        except (OSError, ValueError) as exc:
+            print(dumps_json(dict(operation="promote", target=None, ok=False, result=None, error=str(exc))))
+            return 1
     if name == "kb" and "distill" in arguments:
         try:
             raw = arguments["distill"]

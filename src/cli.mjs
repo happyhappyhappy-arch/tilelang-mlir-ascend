@@ -56,6 +56,7 @@ Commands:
   profile     Inspect saved profiler output
   roofline    Calculate hardware utilization and performance bounds
   kb          Search, read or distill knowledge cards
+  promote     Commit a deferred bench evaluation to best.json / group_best.json
   targets     List discovered hardware targets (active and placeholder)
   doctor      Check installation integrity and local runtime
   upgrade     Plan or apply a managed transactional upgrade
@@ -282,6 +283,9 @@ function formatDoctorHuman(report) {
     lines.push(`Home Dir:  ${report.home_dir}`);
   }
   lines.push(`Package:   ${report.package.name}@${report.package.version}`);
+  if (report.cli) {
+    lines.push(`CLI Root:  ${report.cli.package_root} (fingerprint=${report.cli.fingerprint || 'unknown'})`);
+  }
   lines.push(`Runtime:   node ${report.runtime.node} (${report.runtime.platform})`);
   if (report.runtime.python.available) {
     lines.push(`Python:    ${report.runtime.python.command} (${report.runtime.python.version})`);
@@ -327,7 +331,7 @@ export async function main(
   };
   const pkg = getPackageInfo();
   try {
-    if (['kb', 'profile', 'roofline'].includes(argv[0])) return await runOffline(argv, streams);
+    if (['kb', 'profile', 'roofline', 'promote'].includes(argv[0])) return await runOffline(argv, streams);
     const { command: rawCommand, args, flags } = parseArgs(argv);
 
     if (flags.version && !rawCommand) {
