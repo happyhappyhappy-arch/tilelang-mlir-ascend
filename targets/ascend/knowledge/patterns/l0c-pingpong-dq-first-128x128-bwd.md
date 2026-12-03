@@ -13,7 +13,7 @@ verified_scope: tilelang-ascend
 
 - 多 GEMM 融合反向算子（如 Attention Prefill Backward）因常驻累加器占去一半 L0C（`dk_c 64 KiB + dv_c 64 KiB = 128 KiB`），被迫把 `block_q` 压到 `64`（半宽 `64×128×128` 甚至拆分的 `64×64×128` MMAD）。
 - 实卡 `msprof` 显示 `aic_mac_ratio` 已达 ~`0.94`，但频率修正 MFU 仍停在 ~`82%`（`MFU / aic_mac ≈ 0.87`，明显低于满尺寸 `128×128×128` GEMM 的 ~`0.97`），且 `aiv_vec_ratio`（~`0.40`）和 `aic_fixpipe_ratio`（~`0.57`）仍有充足余量。
-- 实测或预算显示 `L1`（≤`512 KiB`）与 `UB`（≤`256 KiB`）尚能容纳 `128×128`（例如 `480 KiB` L1、`~193.5 KiB` UB），真正卡住扩容的只是 L0C 账本。
+- 实测或预算显示 `L1`（≤`512 KiB`）与 `UB`（≤`248 KiB`，`hardware.json` 中 950 系列 `ub_size = 253,952 B`）尚能容纳 `128×128`（例如 `480 KiB` L1、`~193.5 KiB` UB），真正卡住扩容的只是 `L0C`（`256 KiB`）账本。
 
 ## 核心物理机理
 
@@ -40,7 +40,7 @@ verified_scope: tilelang-ascend
 
 ## 不适用边界
 
-- 当 `L1` 或 `UB` 无法容纳 `128×128`（例如 `head_dim > 128` 或带复杂大状态掩码导致 `L1 > 512 KiB` / `UB > 256 KiB`）时，不可强行扩容，需退回 `64×128` 或 `64×64`。
+- 当 `L1` 或 `UB` 无法容纳 `128×128`（例如 `head_dim > 128` 或带复杂大状态掩码导致 `L1 > 512 KiB` / `UB > 248 KiB`）时，不可强行扩容，需退回 `64×128` 或 `64×64`。
 - 当实卡 `dQ` 写回在极端多核 L2 争抢下耗时持续超过 3 个满尺寸 MMAD 窗口时，需先配合 [l2-adaptive-sectioning.md](l2-adaptive-sectioning.md) 收敛 Q 侧工作集。
 
 ## 验证清单
