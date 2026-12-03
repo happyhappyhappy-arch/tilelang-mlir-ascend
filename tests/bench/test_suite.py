@@ -275,55 +275,45 @@ def test_freeform_groups_and_group_best_tracking(suite):
                             baseline=ref, cases={"small": all_cases["small"]}, frozen_files=["exam.py"])
 
 
-def test_explicit_promotion_metric_and_clock_and_failure_dir(suite):
+def test_clocks_failure_dir_checkpoints_and_deferred_promote(suite, monkeypatch):
     root, _, freeze, run, common = suite
-    # Event time favors ref (candidate slower), device_kernel time favors candidate (2x faster).
-    def ref(key, meta):
-        return meta[0] if meta else {"event": 10.0, "device_kernel": 10.0}
-
-    def cand(key, meta):
-        return meta[0] if meta else {"event": 15.0, "device_kernel": 4.0}
-
-    common["runtime"].time_callable = lambda fn: fn()["event"]
-    common["runtime"].time_device_kernel = lambda fn: fn()["device_kernel"]
-    common["runtime"].read_clocks_mhz = lambda: 1650.0
+    rt = common["runtime"]
+    rt.read_clocks_mhz = lambda: 1650.0
 
     spec_path = root / "spec.json"
-    spec = json.loads(spec_path.read_text())
-    spec["promotion_metric"] = "device_kernel"
-    spec_path.write_text(json.dumps(spec))
+    spec_path.write_text(json.dumps({
+        "pairs": 1, "warmup": 0,
+        "cases": {
+            "small": {"weight": 1, "group": "g_small"},
+            "large": {"weight": 3, "group": "g_large"},
+        },
+    }))
 
-    frozen = freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
-                             baseline=ref, cases=common["cases"], frozen_files=["exam.py"])
-    assert frozen["promotion_metric"] == "device_kernel" and frozen["clocks_verified"] is True
+    frozen = freeze_baseline(project="demo", target="cpu", runtime=rt, baseline=common["baseline"],
+                             cases=common["cases"], frozen_files=["exam.py"], run="frz")
+    assert frozen["clocks_verified"] is True
+    frz_ops = [json.loads(l)["arguments"]["operation"] for l in (root / "runs/frz/history.jsonl").read_text().splitlines()]
+    assert frz_ops == ["freeze_case", "freeze_case", "freeze"]
 
-    res = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
-                    candidate=cand, candidate_files=["kernel.py"], cases=common["cases"], run="dk")
-    assert res["promoted"] is True and res["promotion_metric"] == "device_kernel"
-    assert res["clocks_verified"] is True
-    assert json.loads((root / "best.json").read_text())["promotion_metric"] == "device_kernel"
+    # Deferred promotion via env var holds best.json / group_best.json until promote_evaluation / CLI commits.
+    monkeypatch.setenv("TILELANG_HARNESS_DEFER_PROMOTION", "1")
+    r_def = run(run="deferred")
+    assert r_def["clocks_verified"] is True
+    assert r_def["promotion_deferred"] is True and r_def["would_promote"] is True
+    assert r_def["would_promote_groups"] == ["g_large"]
+    assert r_def["promoted"] is False and not (root / "best.json").exists() and not (root / "group_best.json").exists()
+    def_ops = [json.loads(l)["arguments"]["operation"] for l in (root / "runs/deferred/history.jsonl").read_text().splitlines()]
+    assert def_ops == ["bench_case", "bench_case", "bench"]
 
-    # Switching promotion_metric without refreezing marks comparison ineligible.
-    spec["promotion_metric"] = "event"
-    spec_path.write_text(json.dumps(spec))
-    with pytest.warns(UserWarning):
-        mismatch = run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
-                             candidate=cand, candidate_files=["kernel.py"], cases=common["cases"], run="ev")
-    assert "metric_mismatch" in mismatch["ineligible_reasons"] and not mismatch["promoted"]
-
-    # Runtime without device_kernel hook fails clearly.
-    spec["promotion_metric"] = "device_kernel"
-    spec_path.write_text(json.dumps(spec))
-    delattr(common["runtime"], "time_device_kernel")
-    with pytest.raises(ValueError, match="does not support device_kernel"):
-        freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
-                        baseline=ref, cases=common["cases"], frozen_files=["exam.py"])
+    # Commit via Python CLI `promote` after external guard confirms receipt validity!
+    assert cli_main(["promote", "--project", "demo", "--run", "deferred",
+                     "--evaluation-id", r_def["evaluation_id"]]) == 0
+    assert json.loads((root / "best.json").read_text())["run"] == "deferred"
+    assert set(json.loads((root / "group_best.json").read_text())["groups"]) == {"g_large"}
+    again = promote_evaluation(project="demo", run="deferred", evaluation_id=r_def["evaluation_id"])
+    assert again["ok"] is True and again["promoted"] is False and again["promoted_groups"] == []
 
     # Fallback failure receives failure_dir and preserves trace path in history.
-    spec["promotion_metric"] = "event"
-    spec_path.write_text(json.dumps(spec))
-    freeze_baseline(project="demo", target="cpu", runtime=common["runtime"],
-                    baseline=ref, cases=common["cases"], frozen_files=["exam.py"])
     saved = []
 
     def fail_with_dir(fn, *, failure_dir=None):
@@ -334,120 +324,9 @@ def test_explicit_promotion_metric_and_clock_and_failure_dir(suite):
         saved.append(trace)
         return {"ok": False, "reason": "missing device kernel events", "trace": str(trace)}
 
-    common["runtime"].check_fallback = fail_with_dir
+    rt.check_fallback = fail_with_dir
     with pytest.raises(ValueError, match="missing device kernel events"):
-        run_suite(project="demo", target="cpu", runtime=common["runtime"], baseline=ref,
-                  candidate=cand, candidate_files=["kernel.py"], cases=common["cases"], run="fb")
+        run(run="fb")
     assert saved and saved[0].is_file()
     last = json.loads((root / "runs/fb/history.jsonl").read_text().splitlines()[-1])["response"]
     assert last["cases"]["small"]["fallback"]["trace"] == str(saved[0])
-
-
-def test_batch_device_kernel_dual_event_unknown_tasks_and_deferred_promote(suite, monkeypatch):
-    root, _, _, _, common = suite
-    rt = common["runtime"]
-
-    # Candidate is faster in device_kernel (4 vs 10 ms), but 3.5x slower in E2E Event (35 vs 10 ms)
-    # because it splits into 11 launches.
-    def ref(key, meta):
-        return meta[0] if meta else {"event": 10.0, "dk": 10.0, "kernels": 1, "unknown": {}}
-
-    def cand_split(key, meta):
-        return meta[0] if meta else {"event": 35.0, "dk": 4.0, "kernels": 11, "unknown": {}}
-
-    def cand_fused(key, meta):
-        return meta[0] if meta else {"event": 6.0, "dk": 4.0, "kernels": 1, "unknown": {}}
-
-    def cand_unknown(key, meta):
-        return meta[0] if meta else {"event": 6.0, "dk": 4.0, "kernels": 1,
-                                     "unknown": {"FUTURE_ENGINE": 1}}
-
-    rt.time_callable = lambda fn: fn()["event"]
-    rt.time_device_kernel = lambda fn: fn()["dk"]
-    rt.read_clocks_mhz = lambda: None  # Host probe unavailable; trace backfills 1650 MHz!
-    fallback_calls = []
-    rt.check_fallback = lambda fn, **kw: fallback_calls.append(1) or {"ok": True}
-    profile_calls = []
-    rt.capture_profile = lambda fn, d: profile_calls.append(1) or (d / "trace.json")
-
-    def batch_dk(specs, *, allow_invalid=False):
-        out = []
-        for sp in specs:
-            if callable(sp.get("before")):
-                sp["before"]()
-            payload = sp["fn"]()
-            saved = None
-            if sp.get("save_dir") is not None:
-                sp["save_dir"].mkdir(parents=True, exist_ok=True)
-                p = sp["save_dir"] / "trace.json"
-                p.write_text("{}")
-                saved = str(p)
-            out.append({
-                "duration_ms": payload["dk"],
-                "kernel_count": payload["kernels"],
-                "kernels": [{"name": "k", "task_type": "KERNEL_AIVEC", "count": payload["kernels"],
-                             "total_us": payload["dk"] * 1000, "mean_us": payload["dk"] * 1000 / payload["kernels"]}],
-                "unknown_hardware_tasks": payload["unknown"],
-                "unknown_hardware_us": 100.0 if payload["unknown"] else 0.0,
-                "clock_mhz": 1650.0,
-                "fallback": {"ok": True, "kernel_count": payload["kernels"]},
-                **({"trace": saved} if saved else {}),
-            })
-        return out
-
-    rt.measure_device_kernel_batch = batch_dk
-
-    spec_path = root / "spec.json"
-    spec_path.write_text(json.dumps({
-        "pairs": 1, "warmup": 0, "promotion_metric": "device_kernel",
-        "cases": {
-            "small": {"weight": 1, "group": "g_small", "max_event_ratio": 2.0},
-            "large": {"weight": 3, "group": "g_large", "max_event_ratio": 2.0},
-        },
-    }))
-
-    frozen = freeze_baseline(project="demo", target="cpu", runtime=rt, baseline=ref,
-                             cases=common["cases"], frozen_files=["exam.py"], run="frz")
-    assert frozen["clocks_verified"] is True
-    assert frozen["event_timings_ms"] == {"small": 10.0, "large": 10.0}
-    # Per-case incremental freeze_case checkpoints were recorded.
-    frz_ops = [json.loads(l)["arguments"]["operation"] for l in (root / "runs/frz/history.jsonl").read_text().splitlines()]
-    assert frz_ops == ["freeze_case", "freeze_case", "freeze"]
-
-    # 1) Multi-kernel launch explosion is caught by paired event_ratio & max_event_ratio guardrail!
-    r_split = run_suite(project="demo", target="cpu", runtime=rt, baseline=ref,
-                        candidate=cand_split, candidate_files=["kernel.py"], cases=common["cases"],
-                        run="split", profile=True)
-    assert r_split["clocks_verified"] is True
-    assert r_split["cases"]["small"]["event_ratio"] == pytest.approx(3.5)
-    assert r_split["cases"]["small"]["kernel_count"] == 11
-    assert r_split["cases"]["small"]["baseline_kernel_count"] == 1
-    assert r_split["cases"]["small"]["constraints_met"] is False
-    assert r_split["promoted"] is False
-    # Fallback and --profile reused batch device_kernel captures (zero redundant calls!).
-    assert fallback_calls == [] and profile_calls == []
-    split_ops = [json.loads(l)["arguments"]["operation"] for l in (root / "runs/split/history.jsonl").read_text().splitlines()]
-    assert split_ops == ["bench_case", "bench_case", "bench"]
-
-    # 2) Unknown hardware task blocks official promotion so unaccounted time can never promote silently.
-    r_unk = run_suite(project="demo", target="cpu", runtime=rt, baseline=ref,
-                      candidate=cand_unknown, candidate_files=["kernel.py"], cases=common["cases"], run="unk")
-    assert "unknown_hardware_tasks" in r_unk["ineligible_reasons"]
-    assert r_unk["official_comparison"] is False and r_unk["promoted"] is False
-
-    # 3) Deferred promotion via env var holds best.json / group_best.json until promote_evaluation / CLI commits.
-    monkeypatch.setenv("TILELANG_HARNESS_DEFER_PROMOTION", "1")
-    r_def = run_suite(project="demo", target="cpu", runtime=rt, baseline=ref,
-                      candidate=cand_fused, candidate_files=["kernel.py"], cases=common["cases"], run="deferred")
-    assert r_def["promotion_deferred"] is True and r_def["would_promote"] is True
-    assert set(r_def["would_promote_groups"]) == {"g_small", "g_large"}
-    assert r_def["promoted"] is False and not (root / "best.json").exists() and not (root / "group_best.json").exists()
-
-    # Commit via Python CLI `promote` after external guard confirms receipt validity!
-    assert cli_main(["promote", "--project", "demo", "--run", "deferred",
-                     "--evaluation-id", r_def["evaluation_id"]]) == 0
-    assert json.loads((root / "best.json").read_text())["run"] == "deferred"
-    assert set(json.loads((root / "group_best.json").read_text())["groups"]) == {"g_small", "g_large"}
-    # Direct API idempotency: promoting same evaluation again does not regress or re-promote.
-    again = promote_evaluation(project="demo", run="deferred", evaluation_id=r_def["evaluation_id"])
-    assert again["ok"] is True and again["promoted"] is False and again["promoted_groups"] == []

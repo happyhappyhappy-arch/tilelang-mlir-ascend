@@ -438,44 +438,37 @@ def test_profile_handler_and_fallback_categories(plugin, monkeypatch, tmp_path):
     assert launches == [1] * 4
 
 
-def test_ascend_hardware_process_trace_without_cat_and_failure_preservation(plugin, monkeypatch, tmp_path):
-    hw_pid, freq_pid, overlap_pid, cpu_pid = 153353664, 153353696, 153354208, 153353471
+def test_schema_resilient_trace_pager_and_fallback_failure_preservation(plugin, monkeypatch, tmp_path):
+    hw_pid, cpu_pid = 153353664, 153353471
     metas = [
         {"ph": "M", "pid": hw_pid, "tid": 0, "name": "process_name", "args": {"name": "Ascend Hardware"}},
         {"ph": "M", "pid": hw_pid, "tid": 61, "name": "thread_name", "args": {"name": "Stream 61"}},
-        {"ph": "M", "pid": freq_pid, "tid": 0, "name": "process_name", "args": {"name": "AI Core Freq"}},
-        {"ph": "M", "pid": overlap_pid, "tid": 0, "name": "process_name", "args": {"name": "Overlap Analysis"}},
         {"ph": "M", "pid": cpu_pid, "tid": 1, "name": "thread_name", "args": {"name": "Thread 1"}},
     ]
     trace_events = [
         *metas,
-        {"ph": "C", "pid": freq_pid, "tid": 0, "ts": "1796191613691367.615", "name": "AI Core Freq Die 0", "args": {"MHz": 1650}},
-        {"ph": "X", "pid": hw_pid, "tid": 61, "ts": "1796191613733246.687", "dur": 50.557,
+        {"ph": "X", "pid": hw_pid, "tid": 61, "ts": "100.0", "dur": 50.557,
          "name": "kda_recurrence_kernel", "args": {"Task Type": "KERNEL_AIVEC"}},
-        {"ph": "X", "pid": hw_pid, "tid": 61, "ts": "1796191613733300.000", "dur": 1.25,
+        {"ph": "X", "pid": hw_pid, "tid": 61, "ts": "160.0", "dur": 1.25,
          "name": "sdma_copy", "args": {"Task Type": "SDMA_SQE"}},
-        {"ph": "X", "pid": overlap_pid, "tid": 0, "ts": "1796191613733246.687", "dur": 50.557,
-         "name": "Computing", "args": {}},
+        *[
+            {"ph": "X", "pid": hw_pid, "tid": 61, "ts": str(200 + i), "dur": float(i + 1),
+             "name": f"op_{i}", "args": {"Task Type": "FUTURE_CANN_ENGINE"}}
+            for i in range(10)
+        ],
     ]
 
     trace_path = tmp_path / "trace.json"
     trace_path.write_text(json.dumps(trace_events))
-    assert plugin.parser.list_views(trace_path) == ["summary", "hardware_kernels"]
+    assert plugin.parser.list_views(trace_path) == ["summary", "events"]
     summary = plugin.parser.parse(trace_path, view="summary")["rows"][0]
-    assert summary["device_kernel_count"] == 1
-    assert summary["device_kernel_sum_us"] == pytest.approx(50.557)
-    assert summary["device_kernel_busy_us"] == pytest.approx(50.557)
-    assert summary["recognized_tasks"] == {"KERNEL_AIVEC": 1}
-    assert summary["unrecognized_tasks"] == {"SDMA_SQE": 1}
-    assert summary["clock_mhz"]["median"] == 1650.0
-    hw_rows = plugin.parser.parse(trace_path, view="hardware_kernels")["rows"]
-    assert hw_rows[0] == {
-        "section": "recognized",
-        "value": {"name": "kda_recurrence_kernel", "task_type": "KERNEL_AIVEC", "count": 1,
-                  "total_us": pytest.approx(50.557), "mean_us": pytest.approx(50.557)},
-        "file": "trace.json",
-    }
-    assert hw_rows[1] == {"section": "unrecognized", "value": {"task_type": "SDMA_SQE", "count": 1}, "file": "trace.json"}
+    assert summary["complete_events"] == 12
+    # Summary caps preview to 5 longest events so large traces never blow up agent context.
+    assert len(summary["top_events"]) == 5
+    assert summary["top_events"][0]["name"] == "kda_recurrence_kernel"
+    page = plugin.parser.parse(trace_path, view="events", offset=1, limit=2)
+    assert page["total"] == 12 and len(page["rows"]) == 2
+    assert page["rows"][0]["name"] == "op_9" and page["rows"][0]["task_type"] == "FUTURE_CANN_ENGINE"
 
     current = [trace_events]
 
@@ -487,23 +480,10 @@ def test_ascend_hardware_process_trace_without_cat_and_failure_preservation(plug
 
     monkeypatch.setattr(plugin.runtime, "capture_profile", fake_capture)
     ok_dir = tmp_path / "ok_fail_dir"
-    passed = plugin.runtime.check_fallback(lambda: None, failure_dir=ok_dir)
-    assert passed["ok"] and passed["recognized_tasks"] == {"KERNEL_AIVEC": 1}
-    assert passed["unrecognized_tasks"] == {"SDMA_SQE": 1}
+    assert plugin.runtime.check_fallback(lambda: None, failure_dir=ok_dir)["ok"] is True
     assert not ok_dir.exists()
-    assert plugin.runtime.time_device_kernel(lambda: None) == pytest.approx(0.050557)
 
-    # Overlapping concurrent kernels use merged busy union, not double-counted sum.
-    current[0] = [
-        *metas,
-        {"ph": "X", "pid": hw_pid, "tid": 61, "ts": "1796191613733246.000", "dur": 10.0,
-         "name": "k1", "args": {"Task Type": "KERNEL_AIVEC"}},
-        {"ph": "X", "pid": hw_pid, "tid": 62, "ts": "1796191613733250.000", "dur": 10.0,
-         "name": "k2", "args": {"Task Type": "KERNEL_AICORE"}},
-    ]
-    assert plugin.runtime.time_device_kernel(lambda: None) == pytest.approx(0.014)
-
-    # Failure cases: empty, CPU-only, SDMA-only, and AICPU all fail and preserve the raw trace.
+    # Failure cases: empty, CPU-only, SDMA-only, and AICPU all fail and preserve raw trace.
     for slug, bad_events, expected_reason in [
         ("empty", [], "missing device kernel events"),
         ("cpu_only", [*metas, {"ph": "X", "pid": cpu_pid, "tid": 1, "ts": 1, "dur": 2, "name": "aten::mul", "args": {}}],
@@ -518,14 +498,9 @@ def test_ascend_hardware_process_trace_without_cat_and_failure_preservation(plug
         res = plugin.runtime.check_fallback(lambda: None, failure_dir=fail_dir)
         assert res["ok"] is False and res["reason"] == expected_reason
         assert Path(res["trace"]).is_file() and Path(res["trace"]).parent == fail_dir
-        if slug == "sdma_only":
-            assert res["unrecognized_tasks"] == {"SDMA_SQE": 1}
-        if slug != "aicpu":
-            with pytest.raises(ValueError, match="no positive-duration"):
-                plugin.runtime.time_device_kernel(lambda: None)
 
 
-def test_capture_preserves_kernel_details_csv_and_multi_case_views(plugin, monkeypatch, tmp_path):
+def test_capture_preserves_any_csv_and_multi_case_views(plugin, monkeypatch, tmp_path):
     csv_body = "Name,Type,Duration(us)\nkda_dma_state_kernel,AI_VECTOR_CORE,25.27\n"
 
     def handler(directory):
@@ -538,6 +513,7 @@ def test_capture_preserves_kernel_details_csv_and_multi_case_views(plugin, monke
                  "args": {"Task Type": "AI_VECTOR_CORE"}},
             ]))
             (out / "kernel_details.csv").write_text(csv_body)
+            (out / "future_table.csv").write_text("col\nval\n")
         return write
 
     @contextmanager
@@ -554,95 +530,9 @@ def test_capture_preserves_kernel_details_csv_and_multi_case_views(plugin, monke
     for idx in ("0", "1"):
         trace = plugin.runtime.capture_profile(lambda: None, batch / idx)
         assert trace.is_file() and (batch / idx / "kernel_details.csv").is_file()
+        assert (batch / idx / "future_table.csv").is_file()
 
     views = plugin.parser.list_views(tmp_path / "profile")
-    assert set(views) == {"summary", "hardware_kernels", "0/kernel_details", "1/kernel_details"}
+    assert set(views) == {"summary", "events", "0/kernel_details", "1/kernel_details", "0/future_table", "1/future_table"}
     row = plugin.parser.parse(tmp_path / "profile", view="0/kernel_details")["rows"][0]
     assert row["Name"] == "kda_dma_state_kernel" and row["Duration(us)"] == "25.27"
-
-
-def test_three_bucket_unknown_hardware_tasks_and_deferred_batch_analyse(plugin, monkeypatch, tmp_path):
-    hw_pid, freq_pid = 100, 101
-    mixed_events = [
-        {"ph": "M", "pid": hw_pid, "tid": 0, "name": "process_name", "args": {"name": "Ascend Hardware"}},
-        {"ph": "M", "pid": freq_pid, "tid": 0, "name": "process_name", "args": {"name": "AI Core Freq"}},
-        {"ph": "C", "pid": freq_pid, "tid": 0, "ts": "10", "name": "AI Core Freq Die 0", "args": {"MHz": 1650}},
-        {"ph": "X", "pid": hw_pid, "tid": 1, "ts": "100.0", "dur": 50.557,
-         "name": "kda_kernel", "args": {"Task Type": "KERNEL_AIVEC"}},
-        {"ph": "X", "pid": hw_pid, "tid": 1, "ts": "160.0", "dur": 2.5,
-         "name": "sdma", "args": {"Task Type": "SDMA_SQE"}},
-        {"ph": "X", "pid": hw_pid, "tid": 1, "ts": "200.0", "dur": 100.0,
-         "name": "future_op", "args": {"Task Type": "UNKNOWN_ENGINE_FOR_TEST"}},
-    ]
-    trace_file = tmp_path / "mixed.json"
-    trace_file.write_text(json.dumps(mixed_events))
-    summary = plugin.parser.parse(trace_file, view="summary")["rows"][0]
-    assert summary["recognized_tasks"] == {"KERNEL_AIVEC": 1}
-    assert summary["known_non_compute_tasks"] == {"SDMA_SQE": 1}
-    assert summary["unknown_hardware_tasks"] == {"UNKNOWN_ENGINE_FOR_TEST": 1}
-    assert summary["unknown_hardware_us"] == pytest.approx(100.0)
-
-    # Verify deferred batch capture decouples fast NPU execution from offline analyse().
-    timeline = []
-
-    def handler(directory, analyse_flag=True):
-        def write(_prof):
-            timeline.append(("capture_raw", Path(directory).name, analyse_flag))
-            raw_dir = Path(directory) / "raw_ascend_pt"
-            raw_dir.mkdir(parents=True, exist_ok=True)
-            (raw_dir / "pending.flag").write_text("raw")
-        return write
-
-    def analyse(directory):
-        timeline.append(("analyse", Path(directory).name))
-        out = Path(directory) / "ASCEND_PROFILER_OUTPUT"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "trace_view.json").write_text(json.dumps(mixed_events))
-        (out / "kernel_details.csv").write_text("Name,Duration(us)\nkda_kernel,50.557\n")
-
-    class ProfCtx:
-        def __init__(self, *, activities, on_trace_ready, schedule=None, experimental_config=None):
-            assert activities == ["NPU"] and schedule == ("sched", 0, 0, 1, 1)
-            assert experimental_config == {"profiler_level": "L0", "aic_metrics": "NONE",
-                                           "export_type": ["TEXT"], "data_simplification": True}
-            self._ready = on_trace_ready
-
-        def step(self):
-            timeline.append(("step",))
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self._ready(self)
-
-    profiler = SimpleNamespace(
-        profile=ProfCtx,
-        tensorboard_trace_handler=handler,
-        analyse=analyse,
-        schedule=lambda *, wait, warmup, active, repeat: ("sched", wait, warmup, active, repeat),
-        _ExperimentalConfig=lambda **kw: kw,
-        ProfilerActivity=SimpleNamespace(NPU="NPU"),
-        ProfilerLevel=SimpleNamespace(Level0="L0"),
-        AiCMetrics=SimpleNamespace(AiCoreNone="NONE"),
-        ExportType=SimpleNamespace(Text="TEXT"),
-    )
-    npu = SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu, profiler=profiler))
-
-    rt = type(plugin.runtime)(catalog=plugin.hardware)
-    saved_dir = tmp_path / "saved_profile"
-    samples = rt.measure_device_kernel_batch([
-        {"fn": lambda: timeline.append(("run", 0)), "before": lambda: timeline.append(("before", 0)), "save_dir": saved_dir},
-        {"fn": lambda: timeline.append(("run", 1)), "before": lambda: timeline.append(("before", 1))},
-    ])
-    assert len(samples) == 2
-    # All raw NPU captures must complete BEFORE any offline analyse() begins.
-    capture_positions = [i for i, ev in enumerate(timeline) if ev[0] == "capture_raw"]
-    analyse_positions = [i for i, ev in enumerate(timeline) if ev[0] == "analyse"]
-    assert max(capture_positions) < min(analyse_positions)
-    assert samples[0]["duration_ms"] == pytest.approx(0.050557)
-    assert samples[0]["clock_mhz"] == 1650.0
-    assert samples[0]["unknown_hardware_tasks"] == {"UNKNOWN_ENGINE_FOR_TEST": 1}
-    assert samples[0]["unknown_hardware_us"] == pytest.approx(100.0)
-    assert (saved_dir / "trace.json").is_file() and (saved_dir / "kernel_details.csv").is_file()

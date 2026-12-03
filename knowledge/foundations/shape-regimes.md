@@ -43,16 +43,14 @@ Keep **one public operator contract and independent oracle**, while avoiding the
   - Optimizing one regime per project keeps the agent's working context clean and avoids cross-regime regressions distracting each iteration.
   - Once each regime converges on its own kernel, combine them behind a zero-sync shape dispatcher and verify the complete contract in one unified integration project.
 
-## 3. Choose the Promotion Metric Intentionally
+## 3. Separate End-to-End Event Timing from Pure Device Kernel Inspection
 
-Set `"promotion_metric"` in `spec.json` according to what the caller actually pays:
+Native `bench` measures hardware Event elapsed time around `launch` (millisecond-fast, low overhead, schema-free across SDK versions). Choose your measurement boundary intentionally:
 
-| `promotion_metric` | What It Measures | When to Use It |
-| --- | --- | --- |
-| `"event"` *(default)* | End-to-end device event elapsed time around the callable (includes host launch/wrapper scheduling on the stream). | Eager framework calls where Python/runtime dispatch and kernel launch latency are part of real production latency; medium/large kernels where launch overhead is negligible. |
-| `"device_kernel"` | Pure device compute kernel busy span extracted from hardware profiler traces (excludes host/Python dispatch overhead). | Micro-kernels (`< ~50–100 µs`) where host launch jitter masks 2x kernel speedups; kernels destined for graph capture (CUDA/ACL Graph) or C++ runtimes; diagnosing pure kernel micro-architecture changes. |
+- **End-to-end eager timing (default)**: Measure one invocation per Event pair when Python/host dispatch and kernel launch count matter to the caller (for example, catching a candidate that splits 1 fused kernel into 11 micro-kernels and regresses E2E latency by 3×).
+- **Micro-kernels & graph-captured paths**: When a `< ~50 µs` kernel is masked by host launch jitter, either capture a device graph / fixed inner loop inside `prepare` (documented in `spec.json` and identical for baseline and candidate) or pair fast Event runs with a **single `--profile` capture** and inspect the vendor profiler's native CSV summary (e.g. `kernel_details`) via `tilelang-harness profile` without loading raw `trace.json` into context.
 
-**Diagnostic rule**: Whenever `--profile` is captured, compare `candidate_ms` (Event E2E) against `profile_summary.device_kernel_busy_us`. If device kernel time drops sharply while Event time rises or stays flat, the bottleneck is **host dispatch, argument/wrapper overhead, or launch serialization**—not the device kernel body.
+**Diagnostic rule**: Whenever a candidate improves pure device kernel duration in `--profile` while E2E Event time rises or stays flat, the bottleneck is **host dispatch, launch count explosion, or wrapper overhead**—fuse stages before micro-tuning the kernel body.
 
 ## 4. Keep Hypotheses Attributable
 

@@ -96,7 +96,7 @@ def _settings(root):
         raise ValueError("spec.cases must map required case names to their settings")
     for name, rule in cases.items():
         _number(rule.get("weight", 1), f"{name} weight", positive=False)
-        for key in ("max_ms", "max_ratio", "max_event_ms", "max_event_ratio"):
+        for key in ("max_ms", "max_ratio"):
             if key in rule:
                 _number(rule[key], key)
         if "group" in rule:
@@ -113,18 +113,7 @@ def _settings(root):
         raise ValueError("check_fallback must be all, once or off")
     if type(spec.get("check_baseline_fallback", False)) is not bool:
         raise ValueError("check_baseline_fallback must be boolean")
-    if spec.get("promotion_metric", "event") not in ("event", "device_kernel"):
-        raise ValueError("promotion_metric must be event or device_kernel")
     return spec
-
-
-def _resolve_timer(runtime, metric):
-    if metric == "event":
-        return runtime.time_callable
-    timer = getattr(runtime, "time_device_kernel", None)
-    if not callable(timer):
-        raise ValueError("target runtime does not support device_kernel timing")
-    return timer
 
 
 def _check_fallback(runtime, launch, failure_dir):
@@ -142,24 +131,15 @@ def _clocks_verified(row):
     return bool(clocks) and all(c is not None for c in clocks)
 
 
-def _merge_unknown_tasks(samples):
-    counts = {}
-    total_us = 0.0
-    for sample in samples:
-        for task, count in (sample.get("unknown_hardware_tasks") or {}).items():
-            counts[task] = counts.get(task, 0) + count
-        total_us += float(sample.get("unknown_hardware_us") or 0.0)
-    return counts, total_us
-
-
 def _summarize_profile(target, capture_path):
     try:
         parser = load_target(target).parser
         if parser is None:
             return None
-        page = parser.parse(Path(capture_path), view="summary")
+        capture_dir = Path(capture_path).parent
+        page = parser.parse(capture_dir, view="summary")
         rows = page.get("rows") or []
-        return rows[0] if rows else None
+        return rows if rows else None
     except Exception:
         return None
 
@@ -184,130 +164,28 @@ def _warmup(runtime, case, impls, count):
     runtime.synchronize()
 
 
-def _sample(runtime, case, impl, row, timer):
+def _sample(runtime, case, impl, row):
     launch = case.prepare(impl)
     runtime.synchronize()
     flushed = runtime.flush_cache()
     row["cache_flushed"] = row.get("cache_flushed", True) and flushed is True
     row.setdefault("clocks_mhz", []).append(runtime.read_clocks_mhz())
     runtime.synchronize()
-    return _number(timer(launch), "sample duration")
+    return _number(runtime.time_callable(launch), "sample duration")
 
 
-def _paired(runtime, case, baseline, candidate, row, spec, timer):
+def _paired(runtime, case, baseline, candidate, row, spec):
     _warmup(runtime, case, [baseline, candidate], spec.get("warmup", 1))
     reference_times, candidate_times, ratios = [], [], []
     for _ in range(spec.get("pairs", 3)):
-        a1 = _sample(runtime, case, baseline, row, timer)
-        b1 = _sample(runtime, case, candidate, row, timer)
-        b2 = _sample(runtime, case, candidate, row, timer)
-        a2 = _sample(runtime, case, baseline, row, timer)
+        a1 = _sample(runtime, case, baseline, row)
+        b1 = _sample(runtime, case, candidate, row)
+        b2 = _sample(runtime, case, candidate, row)
+        a2 = _sample(runtime, case, baseline, row)
         reference_times.extend((a1, a2))
         candidate_times.extend((b1, b2))
         ratios.extend((b1 / a1, b2 / a2))
     row.update(baseline_ms=reference_times, candidate_ms=candidate_times, ratio=median(ratios))
-
-
-def _paired_event(runtime, case, baseline, candidate, spec):
-    """Run lightweight unprofiled AB/BA event timing alongside device_kernel timing."""
-    scratch = {}
-    _paired(runtime, case, baseline, candidate, scratch, spec, runtime.time_callable)
-    return scratch["baseline_ms"], scratch["candidate_ms"], scratch["ratio"]
-
-
-def _prepare_before(runtime, row):
-    def _before():
-        runtime.synchronize()
-        flushed = runtime.flush_cache()
-        row["cache_flushed"] = row.get("cache_flushed", True) and flushed is True
-        row.setdefault("clocks_mhz", []).append(runtime.read_clocks_mhz())
-        runtime.synchronize()
-    return _before
-
-
-def _batch_device_kernel_freeze(runtime, case, baseline, row, spec, *, check_fallback, failure_dir):
-    _warmup(runtime, case, [baseline], spec.get("warmup", 1))
-    count = 2 * spec.get("pairs", 3)
-    specs = []
-    for idx in range(count):
-        specs.append({
-            "fn": case.prepare(baseline),
-            "before": _prepare_before(runtime, row),
-            "failure_dir": failure_dir if (check_fallback and idx == 0) else None,
-        })
-    samples = runtime.measure_device_kernel_batch(specs, allow_invalid=True)
-    if check_fallback:
-        row["fallback"] = samples[0]["fallback"]
-        if row["fallback"].get("ok") is not True:
-            raise ValueError(f"baseline fallback check failed: {row['fallback'].get('reason')}")
-    durations = []
-    for idx, sample in enumerate(samples):
-        if row["clocks_mhz"][idx] is None and sample.get("clock_mhz") is not None:
-            row["clocks_mhz"][idx] = sample["clock_mhz"]
-        if sample.get("duration_ms") is None:
-            raise ValueError("no positive-duration device kernel events observed")
-        durations.append(_number(sample["duration_ms"], "sample duration"))
-    row["samples_ms"] = durations
-    row["kernel_count"] = samples[0].get("kernel_count")
-    row["kernels"] = samples[0].get("kernels", [])
-    unknown, unknown_us = _merge_unknown_tasks(samples)
-    if unknown:
-        row["unknown_hardware_tasks"] = unknown
-        row["unknown_hardware_us"] = unknown_us
-    return samples
-
-
-def _batch_device_kernel_paired(runtime, case, baseline, candidate, row, spec, *,
-                                check_fallback, failure_dir, save_dir):
-    _warmup(runtime, case, [baseline, candidate], spec.get("warmup", 1))
-    specs = []
-    order = []
-    first_cand_seen = False
-    for _ in range(spec.get("pairs", 3)):
-        for role, impl in (("A", baseline), ("B", candidate), ("B", candidate), ("A", baseline)):
-            is_first_cand = role == "B" and not first_cand_seen
-            if is_first_cand:
-                first_cand_seen = True
-            specs.append({
-                "fn": case.prepare(impl),
-                "before": _prepare_before(runtime, row),
-                "failure_dir": failure_dir if (check_fallback and is_first_cand) else None,
-                "save_dir": save_dir if (save_dir is not None and is_first_cand) else None,
-            })
-            order.append(role)
-    samples = runtime.measure_device_kernel_batch(specs, allow_invalid=True)
-    first_cand_idx = order.index("B")
-    first_base_idx = order.index("A")
-    if check_fallback:
-        row["fallback"] = samples[first_cand_idx]["fallback"]
-        if row["fallback"].get("ok") is not True:
-            raise ValueError(f"candidate fallback check failed: {row['fallback'].get('reason')}")
-    reference_times, candidate_times, ratios = [], [], []
-    pair_buf = []
-    for idx, (role, sample) in enumerate(zip(order, samples)):
-        if row["clocks_mhz"][idx] is None and sample.get("clock_mhz") is not None:
-            row["clocks_mhz"][idx] = sample["clock_mhz"]
-        if sample.get("duration_ms") is None:
-            raise ValueError("no positive-duration device kernel events observed")
-        val = _number(sample["duration_ms"], "sample duration")
-        pair_buf.append(val)
-        if len(pair_buf) == 4:
-            a1, b1, b2, a2 = pair_buf
-            reference_times.extend((a1, a2))
-            candidate_times.extend((b1, b2))
-            ratios.extend((b1 / a1, b2 / a2))
-            pair_buf = []
-    row.update(
-        baseline_ms=reference_times, candidate_ms=candidate_times, ratio=median(ratios),
-        baseline_kernel_count=samples[first_base_idx].get("kernel_count"),
-        kernel_count=samples[first_cand_idx].get("kernel_count"),
-        kernels=samples[first_cand_idx].get("kernels", []),
-    )
-    unknown, unknown_us = _merge_unknown_tasks(samples)
-    if unknown:
-        row["unknown_hardware_tasks"] = unknown
-        row["unknown_hardware_us"] = unknown_us
-    return samples[first_cand_idx]
 
 
 def resolve_runtime(target):
@@ -335,7 +213,7 @@ def _defer_promotion_flag(explicit):
     return os.getenv("TILELANG_HARNESS_DEFER_PROMOTION", "").strip().lower() in ("1", "true", "yes")
 
 
-def _compute_promotions(*, root, frozen, spec, metric, run, evaluation_id, identity, result,
+def _compute_promotions(*, root, frozen, spec, run, evaluation_id, identity, result,
                         declared_groups, eligible, group_eligible, constraints_met, score):
     best_path, group_best_path = root / "best.json", root / "group_best.json"
     group_snapshot = None
@@ -343,7 +221,7 @@ def _compute_promotions(*, root, frozen, spec, metric, run, evaluation_id, ident
     if group_eligible and declared_groups and result.get("groups"):
         stored = _read(group_best_path) if group_best_path.exists() else None
         if not stored or stored.get("generation") != frozen["generation"]:
-            stored = {"generation": frozen["generation"], "promotion_metric": metric, "groups": {}}
+            stored = {"generation": frozen["generation"], "groups": {}}
         for group_name, entry in result["groups"].items():
             if not entry["constraints_met"] or "weighted_ms" not in entry:
                 continue
@@ -367,7 +245,7 @@ def _compute_promotions(*, root, frozen, spec, metric, run, evaluation_id, ident
                 incumbent = best["weighted_ms"]
         if constraints_met and score < incumbent:
             best_snapshot = dict(run=run, evaluation_id=evaluation_id, generation=frozen["generation"],
-                                 promotion_metric=metric, candidate_files=identity, weighted_ms=score)
+                                 candidate_files=identity, weighted_ms=score)
     return best_snapshot, group_snapshot, promoted_groups
 
 
@@ -382,57 +260,36 @@ def freeze_baseline(*, project, target, cases, baseline, frozen_files, runtime=N
         if len(files) < 2:
             raise ValueError("freeze the exam source as well as spec.json")
         spec = _settings(root)
-        metric = spec.get("promotion_metric", "event")
-        timer = _resolve_timer(runtime, metric)
-        has_batch_dk = metric == "device_kernel" and callable(getattr(runtime, "measure_device_kernel_batch", None))
-        result["promotion_metric"] = metric
         if set(cases) != set(spec["cases"]):
             raise ValueError("baseline requires every spec case")
         env = _environment(runtime)
         _accuracy(cases, baseline, result["cases"])
         timings = {}
-        event_timings = {}
         for index, (name, case) in enumerate(cases.items()):
             row = result["cases"][name]
             if "group" in spec["cases"][name]:
                 row["group"] = spec["cases"][name]["group"].strip()
             row["fallback"] = {"checked": False}
-            if has_batch_dk:
+            if spec.get("check_baseline_fallback"):
                 failure_dir = root / "runs" / run / "fallback_failures" / f"freeze_{index}"
-                _batch_device_kernel_freeze(
-                    runtime, case, baseline, row, spec,
-                    check_fallback=spec.get("check_baseline_fallback", False),
-                    failure_dir=failure_dir,
-                )
-            else:
-                if spec.get("check_baseline_fallback"):
-                    failure_dir = root / "runs" / run / "fallback_failures" / f"freeze_{index}"
-                    row["fallback"] = _check_fallback(runtime, case.prepare(baseline), failure_dir)
-                    if row["fallback"].get("ok") is not True:
-                        raise ValueError(f"baseline fallback check failed for {name}")
-                _warmup(runtime, case, [baseline], spec.get("warmup", 1))
-                row["samples_ms"] = [_sample(runtime, case, baseline, row, timer)
-                                     for _ in range(2 * spec.get("pairs", 3))]
-            if metric == "device_kernel":
-                ev_scratch = {}
-                _warmup(runtime, case, [baseline], spec.get("warmup", 1))
-                row["event_samples_ms"] = [_sample(runtime, case, baseline, ev_scratch, runtime.time_callable)
-                                           for _ in range(2 * spec.get("pairs", 3))]
-                event_timings[name] = median(row["event_samples_ms"])
+                row["fallback"] = _check_fallback(runtime, case.prepare(baseline), failure_dir)
+                if row["fallback"].get("ok") is not True:
+                    raise ValueError(f"baseline fallback check failed for {name}")
+            _warmup(runtime, case, [baseline], spec.get("warmup", 1))
+            row["samples_ms"] = [_sample(runtime, case, baseline, row)
+                                 for _ in range(2 * spec.get("pairs", 3))]
             row["clocks_verified"] = _clocks_verified(row)
             timings[name] = median(row["samples_ms"])
             _record(root, run, "freeze_case", {
-                "operation": "freeze_case", "case": name, "ok": True,
-                "promotion_metric": metric, "data": row,
+                "operation": "freeze_case", "case": name, "ok": True, "data": row,
             })
         cache_flushed = all(row["cache_flushed"] for row in result["cases"].values())
         clocks_verified = all(row["clocks_verified"] for row in result["cases"].values())
         if not cache_flushed:
             warn("Baseline cache eviction unverified; timings are diagnostic", stacklevel=2)
         frozen = dict(cache_flushed=cache_flushed, clocks_verified=clocks_verified,
-                      generation=uuid4().hex, promotion_metric=metric, frozen_files=files,
-                      target=target, environment=env, timings_ms=timings, run=run,
-                      **({"event_timings_ms": event_timings} if event_timings else {}))
+                      generation=uuid4().hex, frozen_files=files,
+                      target=target, environment=env, timings_ms=timings, run=run)
         with _locked(root):
             if verify_frozen_files(frozen):
                 raise ValueError("exam changed while measuring baseline")
@@ -460,15 +317,13 @@ def run_suite(*, project, target, cases, baseline, candidate, candidate_files,
     evaluation_id = uuid4().hex
     reasons = []
     defer = _defer_promotion_flag(defer_promotion)
-    result = dict(ineligible_reasons=reasons, evaluation_id=evaluation_id, ok=False, official_comparison=False, comparable_to_baseline=False,
-                  exam_modified=False, promoted=False, target=target, run=run, cases={})
+    result = dict(ineligible_reasons=reasons, evaluation_id=evaluation_id, ok=False, official_comparison=False,
+                  comparable_to_baseline=False, exam_modified=False, promoted=False, target=target, run=run, cases={})
     try:
         with _locked(root):
             frozen = _read(baseline_path) if baseline_path.exists() else None
             changed = verify_frozen_files(frozen) if frozen else []
             spec = _settings(root)
-        metric = spec.get("promotion_metric", "event")
-        result["promotion_metric"] = metric
         result["exam_modified"] = bool(changed)
         if not frozen:
             reasons.append("no_frozen_baseline")
@@ -482,8 +337,6 @@ def run_suite(*, project, target, cases, baseline, candidate, candidate_files,
         if not identity or frozen and identity.keys() & frozen["frozen_files"].keys():
             raise ValueError("identify candidate sources separately from exam files")
         runtime = resolve_runtime(target) if runtime is None else runtime
-        timer = _resolve_timer(runtime, metric)
-        has_batch_dk = metric == "device_kernel" and callable(getattr(runtime, "measure_device_kernel_batch", None))
         env = _environment(runtime)
         result.update(environment=env, candidate_files=identity,
                       generation=frozen["generation"] if frozen else None)
@@ -496,76 +349,39 @@ def run_suite(*, project, target, cases, baseline, candidate, candidate_files,
                 reasons.append("target_mismatch")
             if frozen["environment"] != env:
                 reasons.append("environment_mismatch")
-            if frozen.get("promotion_metric", "event") != metric:
-                reasons.append("metric_mismatch")
             # Older baselines required a successful flush to freeze.
             if not frozen.get("cache_flushed", True):
                 reasons.append("baseline_cache_not_flushed")
         policy = spec.get("check_fallback", "all")
         score = 0.0
         constraints_met = True
-        profiled_cases = set()
         for index, (name, case) in enumerate(cases.items()):
             row = result["cases"][name]
             rule = spec["cases"][name]
             if "group" in rule:
                 row["group"] = rule["group"].strip()
-            need_fb = policy == "all" or (policy == "once" and index == 0)
-            if not need_fb:
+            if policy == "all" or (policy == "once" and index == 0):
+                failure_dir = root / "runs" / run / "fallback_failures" / f"{evaluation_id}_{index}"
+                row["fallback"] = _check_fallback(runtime, case.prepare(candidate), failure_dir)
+                if row["fallback"].get("ok") is not True:
+                    reasons.append("fallback_check_failed")
+                    raise ValueError(f"candidate fallback check failed for {name}: {row['fallback'].get('reason')}")
+            else:
                 row["fallback"] = {"checked": False}
                 if "fallback_not_checked" not in reasons:
                     reasons.append("fallback_not_checked")
-            if has_batch_dk:
-                failure_dir = root / "runs" / run / "fallback_failures" / f"{evaluation_id}_{index}"
-                save_dir = (root / "runs" / run / "profile" / evaluation_id / str(index)) if profile else None
-                try:
-                    cand_sample = _batch_device_kernel_paired(
-                        runtime, case, baseline, candidate, row, spec,
-                        check_fallback=need_fb, failure_dir=failure_dir, save_dir=save_dir,
-                    )
-                except ValueError as exc:
-                    if need_fb and row.get("fallback", {}).get("ok") is False:
-                        reasons.append("fallback_check_failed")
-                    raise ValueError(f"{exc} ({name})") from exc
-                if row.get("unknown_hardware_tasks") and "unknown_hardware_tasks" not in reasons:
-                    reasons.append("unknown_hardware_tasks")
-                if profile and cand_sample.get("trace"):
-                    capture = cand_sample["trace"]
-                    row["profile"] = capture
-                    summary = _summarize_profile(target, capture)
-                    if summary is not None:
-                        row["profile_summary"] = summary
-                    result.setdefault("profiles", []).append(capture)
-                    profiled_cases.add(name)
-            else:
-                if need_fb:
-                    failure_dir = root / "runs" / run / "fallback_failures" / f"{evaluation_id}_{index}"
-                    row["fallback"] = _check_fallback(runtime, case.prepare(candidate), failure_dir)
-                    if row["fallback"].get("ok") is not True:
-                        reasons.append("fallback_check_failed")
-                        raise ValueError(f"candidate fallback check failed for {name}: {row['fallback'].get('reason')}")
-                _paired(runtime, case, baseline, candidate, row, spec, timer)
-
-            if metric == "device_kernel":
-                ev_base, ev_cand, ev_ratio = _paired_event(runtime, case, baseline, candidate, spec)
-                row.update(event_baseline_ms=ev_base, event_candidate_ms=ev_cand, event_ratio=ev_ratio)
-
+            _paired(runtime, case, baseline, candidate, row, spec)
             row["clocks_verified"] = _clocks_verified(row)
             if not row["cache_flushed"] and "cache_not_flushed" not in reasons:
                 reasons.append("cache_not_flushed")
-            ev_ok = True
-            if "event_candidate_ms" in row:
-                ev_ok = (median(row["event_candidate_ms"]) <= rule.get("max_event_ms", math.inf)
-                         and row["event_ratio"] <= rule.get("max_event_ratio", math.inf))
             row["constraints_met"] = (median(row["candidate_ms"]) <= rule.get("max_ms", math.inf)
-                                      and row["ratio"] <= rule.get("max_ratio", math.inf)
-                                      and ev_ok)
+                                      and row["ratio"] <= rule.get("max_ratio", math.inf))
             constraints_met = constraints_met and row["constraints_met"]
             if frozen and name in frozen["timings_ms"]:
                 score += rule.get("weight", 1) * row["ratio"] * frozen["timings_ms"][name]
             _record(root, run, "bench_case", {
                 "operation": "bench_case", "evaluation_id": evaluation_id, "case": name,
-                "ok": True, "promotion_metric": metric, "data": row,
+                "ok": True, "data": row,
             })
         result["clocks_verified"] = all(row["clocks_verified"] for row in result["cases"].values())
 
@@ -595,8 +411,6 @@ def run_suite(*, project, target, cases, baseline, candidate, candidate_files,
 
         if profile:
             for index, (name, case) in enumerate(cases.items()):
-                if name in profiled_cases:
-                    continue
                 directory = root / "runs" / run / "profile" / evaluation_id / str(index)
                 directory.mkdir(parents=True, exist_ok=True)
                 capture = str(runtime.capture_profile(case.prepare(candidate), directory))
@@ -622,7 +436,7 @@ def run_suite(*, project, target, cases, baseline, candidate, candidate_files,
             if eligible:
                 result["weighted_ms"] = score
             best_snapshot, group_snapshot, promoted_groups = _compute_promotions(
-                root=root, frozen=frozen, spec=spec, metric=metric, run=run,
+                root=root, frozen=frozen, spec=spec, run=run,
                 evaluation_id=evaluation_id, identity=identity, result=result,
                 declared_groups=declared_groups, eligible=eligible,
                 group_eligible=group_eligible, constraints_met=constraints_met, score=score,
@@ -688,9 +502,6 @@ def promote_evaluation(*, project, run, evaluation_id=None):
         if verify_frozen_files(frozen):
             raise ValueError("frozen exam files have been modified")
         spec = _settings(root)
-        metric = record.get("promotion_metric", "event")
-        if frozen.get("promotion_metric", "event") != metric:
-            raise ValueError("evaluation promotion_metric does not match current baseline")
         reasons = list(record.get("ineligible_reasons") or [])
         eligible = not reasons and bool(record.get("official_comparison"))
         group_eligible = not [r for r in reasons if r != "missing_cases"]
@@ -701,7 +512,7 @@ def promote_evaluation(*, project, run, evaluation_id=None):
         constraints_met = all(row.get("constraints_met", False) for row in (record.get("cases") or {}).values())
         score = record.get("weighted_ms", math.inf)
         best_snapshot, group_snapshot, promoted_groups = _compute_promotions(
-            root=root, frozen=frozen, spec=spec, metric=metric, run=run_slug,
+            root=root, frozen=frozen, spec=spec, run=run_slug,
             evaluation_id=record["evaluation_id"], identity=record["candidate_files"],
             result=record, declared_groups=declared_groups, eligible=eligible,
             group_eligible=group_eligible, constraints_met=constraints_met, score=score,
@@ -709,8 +520,7 @@ def promote_evaluation(*, project, run, evaluation_id=None):
         outcome = {
             "operation": "promote", "ok": True, "project": project_slug, "run": run_slug,
             "evaluation_id": record["evaluation_id"], "generation": frozen["generation"],
-            "promotion_metric": metric, "promoted": best_snapshot is not None,
-            "promoted_groups": promoted_groups,
+            "promoted": best_snapshot is not None, "promoted_groups": promoted_groups,
         }
         _record(root, run_slug, "promote", outcome)
         if group_snapshot is not None:
