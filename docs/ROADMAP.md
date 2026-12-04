@@ -11,7 +11,7 @@ See also: [Architecture](architecture.md) · [Adding a Target](adding-a-target.m
 - **Evaluation and analysis**: Native Python bench with a frozen baseline, paired timing, on-demand profiler capture and run history. The npm CLI provides offline roofline, knowledge queries, and deferred best promotion.
 - **Active Hardware Targets**:
   - `ascend` — Huawei Ascend NPU target pack (`targets/ascend/`) with runtime hooks, verified Ascend 950 roofline catalogs, target profiling/simulation skills, examples, and distilled micro-architecture cards.
-- **Ultra-Thin Skills & Opt-In Autopilot**: Lean workflow skills (`tilelang-optimize`, `tilelang-distill`), multi-host `npx` installer (`codex`, `claude-code`, `antigravity`, `.agent`), and opt-in `tilelang-autopilot` (`--with-autopilot`) for multi-operator batch pipelines.
+- **Ultra-Thin Skills & Opt-In Autopilot**: Lean workflow skills (`tilelang-optimize`, `tilelang-distill`), multi-host `npx` installer (`codex`, `claude-code`, `antigravity`, `.agents`), and opt-in `tilelang-autopilot` (`--with-autopilot`) for multi-operator batch pipelines.
 - **Pluggable Knowledge Base (`tilelang_harness.kb`)**: Built-in zero-dependency `local` Markdown store, custom `KnowledgeBackend` plugin loading (`pkg.mod:factory`, file path, or entry point), and clean `none` mode for external RAG/Wiki MCP servers.
 
 ---

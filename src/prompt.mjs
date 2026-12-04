@@ -41,7 +41,7 @@ export const SCOPE_OPTIONS = Object.freeze([
   Object.freeze({
     id: 'global',
     label: 'Global',
-    hint: 'Install once for all repos (~/.codex, ~/.gemini, ~/.claude, ~/.agent)',
+    hint: 'Install once for all repos (~/.codex, ~/.gemini, ~/.claude, ~/.agents)',
   }),
   Object.freeze({
     id: 'local',

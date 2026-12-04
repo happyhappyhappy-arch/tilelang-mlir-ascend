@@ -1120,7 +1120,7 @@ export function uninstallWorkspace({
     };
   });
 
-  // In global mode, never delete top-level ~/.codex / ~/.claude / ~/.gemini / ~/.agent dirs;
+  // In global mode, never delete top-level ~/.codex / ~/.claude / ~/.gemini / ~/.agents dirs;
   // only prune empty .harness and empty skills subdirectories inside them.
   pruneEmptyDirs(metaDir, pruneStopDir);
   pruneEmptyDirs(skillsDirPath, pruneStopDir);

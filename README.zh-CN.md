@@ -70,7 +70,7 @@
 
 | 组件 | 形态 | 解决的具体问题 |
 | --- | --- | --- |
-| **`npx tilelang-harness`** | 跨平台 Node.js CLI | 面向 Codex / Claude Code / Antigravity / `.agent` 的安装与生命周期管理（`init`、`targets`、`doctor`、`upgrade`、`rollback`、`uninstall`）。 |
+| **`npx tilelang-harness`** | 跨平台 Node.js CLI | 面向 Codex / Claude Code / Antigravity / `.agents` 的安装与生命周期管理（`init`、`targets`、`doctor`、`upgrade`、`rollback`、`uninstall`）。 |
 | **`bench_template.py` + `tilelang_harness.bench`** | Python 模板 + 极薄进程内评测库 | 在真实 `bench_<op>.py`（并支持 `pytest` 复用）中一体化完成考卷哈希校验、全量精度门禁、清 Cache/稳频/AB-BA 计时与 `--profile` 采集，并自动记录至 `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`。 |
 | **`tilelang-harness roofline`** | 离线 Python CLI | 基于 `targets/<name>/hardware/` 确定性计算多引擎 Roofline、MFU、BWU 与受限资源，消除模型心算偏差。 |
 | **`tilelang-harness kb`** | 可插拔 Python 模块与 CLI | 统一 `KnowledgeBackend` 检索与沉淀接口，支持内置 `local`、用户自定义 RAG/向量库插件，或 `none`（外部 MCP）。详见 [docs/custom-kb.md](docs/custom-kb.md)。 |

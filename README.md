@@ -70,7 +70,7 @@ For full architecture specifications, hardware abstraction interfaces, `bench` l
 
 | Component | Form | Role |
 | --- | --- | --- |
-| **`npx tilelang-harness`** | Cross-platform Node.js CLI | Multi-host installer (`init`, `targets`, `doctor`, `upgrade`, `rollback`, `uninstall`) for Codex, Claude Code, Antigravity, and `.agent`. |
+| **`npx tilelang-harness`** | Cross-platform Node.js CLI | Multi-host installer (`init`, `targets`, `doctor`, `upgrade`, `rollback`, `uninstall`) for Codex, Claude Code, Antigravity, and `.agents`. |
 | **`bench_template.py` + `tilelang_harness.bench`** | Python template & thin in-process helper | Keeps accuracy, paired AB/BA timing, cache flush, clock checks, and `--profile` capture inside native `bench_<op>.py` (and reusable in `pytest`) on real tensors; auto-logs to `.tilelang-harness/<project>/runs/<run-id>/history.jsonl`. |
 | **`tilelang-harness roofline`** | Offline Python CLI | Deterministic multi-engine roofline, MFU, BWU, and bottleneck classification from `targets/<name>/hardware/`. |
 | **`tilelang-harness kb`** | Pluggable Python module & CLI | Knowledge retrieval & distillation behind `KnowledgeBackend` (`local` Markdown, custom RAG/vector DB plugin, or `none` for external MCP). See [docs/custom-kb.md](docs/custom-kb.md). |
@@ -122,7 +122,7 @@ Supported coding agent hosts:
 | `codex` (default) | — | `~/.codex/skills/` + `~/.codex/AGENTS.md` | `.agents/skills/` + `AGENTS.md` |
 | `antigravity` | `agy` | `~/.gemini/config/skills/` + `~/.gemini/GEMINI.md` | `.agents/skills/` + `AGENTS.md` |
 | `claude-code` | `claude` | `~/.claude/skills/` + `~/.claude/CLAUDE.md` | `.claude/skills/` + `CLAUDE.md` |
-| `agent` | `.agent`, `generic` | `~/.agent/skills/` + `~/.agent/AGENTS.md` | `.agent/skills/` + `AGENTS.md` |
+| `agent` | `.agents`, `agents`, `.agent`, `generic` | `~/.agents/skills/` + `~/.agents/AGENTS.md` | `.agents/skills/` + `AGENTS.md` |
 
 The installer tracks managed files in `manifest.json`, supports transactional `upgrade` / `resume` / `rollback` / `uninstall`, and never mutates `.gitignore` or user files.
 

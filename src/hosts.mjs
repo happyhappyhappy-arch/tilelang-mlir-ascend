@@ -58,19 +58,19 @@ export const HOSTS = Object.freeze({
   }),
   agent: Object.freeze({
     id: 'agent',
-    label: 'Generic .agent',
-    aliases: Object.freeze(['.agent', 'generic']),
+    label: 'Generic .agents',
+    aliases: Object.freeze(['.agents', 'agents', '.agent', 'generic']),
     local: Object.freeze({
-      rootDir: '.agent',
-      skillsDir: '.agent/skills',
-      metadataDir: '.agent/.harness',
+      rootDir: '.agents',
+      skillsDir: '.agents/skills',
+      metadataDir: '.agents/.harness',
       instructionFile: 'AGENTS.md',
     }),
     global: Object.freeze({
-      rootDir: '.agent',
-      skillsDir: '.agent/skills',
-      metadataDir: '.agent/.harness',
-      instructionFile: '.agent/AGENTS.md',
+      rootDir: '.agents',
+      skillsDir: '.agents/skills',
+      metadataDir: '.agents/.harness',
+      instructionFile: '.agents/AGENTS.md',
     }),
   }),
 });
@@ -135,7 +135,7 @@ export function resolveHost(name) {
   const host = ALIAS_MAP.get(key);
   if (!host) {
     throw new Error(
-      `unsupported host "${name}"; choose one of: ${CANONICAL_HOST_IDS.join(', ')} (aliases: agy, claude, .agent, generic)`,
+      `unsupported host "${name}"; choose one of: ${CANONICAL_HOST_IDS.join(', ')} (aliases: agy, claude, .agents, agents, .agent, generic)`,
     );
   }
   return host;

@@ -71,7 +71,7 @@ Common Options:
   -d, --dir <path>        Target project directory for --local (default: ".")
                           Aliases: -w, --workspace, --project-dir
       --host <name>       Target host: codex | antigravity | claude-code | agent
-                          Aliases: agy, claude, .agent, generic
+                          Aliases: agy, claude, .agents, agents, .agent, generic
                           (init accepts comma-separated or repeated --host)
       --target <list>     Hardware target(s) to install (default: core skills only)
       --with-autopilot    Also install the tilelang-autopilot skill (default: off)

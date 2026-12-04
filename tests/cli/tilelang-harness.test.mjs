@@ -417,9 +417,11 @@ test('legacy adoption requires exact match of old bundle and enables upgrades', 
 test('supports all 4 host targets, aliases, path rewriting, and coexistence', async () => {
   assert.equal(resolveHost('agy').id, 'antigravity');
   assert.equal(resolveHost('claude').id, 'claude-code');
+  assert.equal(resolveHost('.agents').id, 'agent');
+  assert.equal(resolveHost('agents').id, 'agent');
   assert.equal(resolveHost('.agent').id, 'agent');
   assert.equal(resolveHost('generic').id, 'agent');
-  assert.throws(() => parseHostList(['codex,agent']), /conflicting hosts/);
+  assert.equal(parseHostList(['codex,agent'], 'local').length, 1);
 
   // 1. Codex + Claude Code coexist cleanly in the same workspace (with --with-autopilot to verify full rewriting).
   await withTempDir(async (tmp) => {
@@ -466,7 +468,7 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
     assert.match(ambig.stderr, /multiple local installations detected/);
   });
 
-  // 2. Antigravity and generic .agent each install cleanly (default lean install).
+  // 2. Antigravity and generic .agents each install cleanly (default lean install).
   await withTempDir(async (tmp) => {
     const res = await runCliInProcess(['init', '--workspace', tmp, '--host', 'antigravity']);
     assert.equal(res.code, 0, res.stderr);
@@ -479,14 +481,14 @@ test('supports all 4 host targets, aliases, path rewriting, and coexistence', as
   });
 
   await withTempDir(async (tmp) => {
-    const res = await runCliInProcess(['init', '--workspace', tmp, '--host', '.agent']);
+    const res = await runCliInProcess(['init', '--workspace', tmp, '--host', '.agents']);
     assert.equal(res.code, 0, res.stderr);
-    assert.deepEqual(fs.readdirSync(path.join(tmp, '.agent/skills')).sort(), [...CORE_SKILL_NAMES].sort());
+    assert.deepEqual(fs.readdirSync(path.join(tmp, '.agents/skills')).sort(), [...CORE_SKILL_NAMES].sort());
     const agentsMd = fs.readFileSync(path.join(tmp, 'AGENTS.md'), 'utf8');
-    assert.match(agentsMd, /\.agent\/skills\/tilelang-optimize\/SKILL\.md/);
-    const manifest = JSON.parse(fs.readFileSync(path.join(tmp, '.agent/.harness/manifest.json'), 'utf8'));
+    assert.match(agentsMd, /\.agents\/skills\/tilelang-optimize\/SKILL\.md/);
+    const manifest = JSON.parse(fs.readFileSync(path.join(tmp, '.agents/.harness/manifest.json'), 'utf8'));
     assert.equal(manifest.host, 'agent');
-    assert.equal(manifest.skills_dir, '.agent/skills');
+    assert.equal(manifest.skills_dir, '.agents/skills');
   });
 });
 
@@ -696,7 +698,7 @@ test('interactive menu state machine handles scope, navigation, multi-select, co
   assert.equal(scopeState.done, true);
   assert.equal(scopeState.items[scopeState.cursor].id, 'local');
 
-  // Local mode host menu rejects conflicting AGENTS.md layouts.
+  // Local mode host menu requires at least one host and cleanly shares .agents across codex/antigravity/agent.
   let state = createHostMenuState(['codex'], 'local');
   state = applyMenuKey(state, { name: 'space', sequence: ' ' });
   state = applyMenuKey(state, { name: 'return' });
@@ -704,14 +706,7 @@ test('interactive menu state machine handles scope, navigation, multi-select, co
   assert.match(state.error, /Select at least one host/);
 
   state = applyMenuKey(state, { sequence: '1' });
-  state = applyMenuKey(state, { sequence: '4' });
-  state = applyMenuKey(state, { name: 'return' });
-  assert.equal(state.done, false);
-  assert.match(state.error, /conflicting hosts/);
-
-  state = applyMenuKey(state, { sequence: '4' });
-  state = applyMenuKey(state, { name: 'up' });
-  state = applyMenuKey(state, { name: 'space', sequence: ' ' });
+  state = applyMenuKey(state, { sequence: '3' });
   const rendered = renderHostMenu(state, { isTTY: false }).join('\n');
   assert.match(rendered, /◉ Codex/);
   assert.match(rendered, /◉ Claude Code/);
@@ -725,8 +720,8 @@ test('interactive menu state machine handles scope, navigation, multi-select, co
   assert.equal(allGlobal.valid, true);
   assert.equal(allGlobal.error, null);
 
-  // Local mode shared-layout informational note.
-  const shared = validateSelection(['codex', 'antigravity'], 'local');
+  // Local mode shared-layout informational note (codex, antigravity, and generic .agents share .agents/skills).
+  const shared = validateSelection(['codex', 'antigravity', 'agent'], 'local');
   assert.equal(shared.valid, true);
   assert.match(shared.note, /share the same/);
 
@@ -753,7 +748,7 @@ test('global install supports all 4 hosts simultaneously, rewrites ~/ paths, and
     assert.equal(fs.readdirSync(path.join(fakeHome, '.codex/skills')).length, SKILL_NAMES.length);
     assert.equal(fs.readdirSync(path.join(fakeHome, '.gemini/config/skills')).length, SKILL_NAMES.length);
     assert.equal(fs.readdirSync(path.join(fakeHome, '.claude/skills')).length, SKILL_NAMES.length);
-    assert.equal(fs.readdirSync(path.join(fakeHome, '.agent/skills')).length, SKILL_NAMES.length);
+    assert.equal(fs.readdirSync(path.join(fakeHome, '.agents/skills')).length, SKILL_NAMES.length);
 
     assert.match(
       fs.readFileSync(path.join(fakeHome, '.codex/AGENTS.md'), 'utf8'),
@@ -768,8 +763,8 @@ test('global install supports all 4 hosts simultaneously, rewrites ~/ paths, and
       /~\/\.claude\/skills\/tilelang-optimize\/SKILL\.md/,
     );
     assert.match(
-      fs.readFileSync(path.join(fakeHome, '.agent/AGENTS.md'), 'utf8'),
-      /~\/\.agent\/skills\/tilelang-optimize\/SKILL\.md/,
+      fs.readFileSync(path.join(fakeHome, '.agents/AGENTS.md'), 'utf8'),
+      /~\/\.agents\/skills\/tilelang-optimize\/SKILL\.md/,
     );
 
     // Bundled script docs point to ~/ global skills while keeping external TileLang references untouched.
