@@ -30,6 +30,8 @@ def main(argv=None):
     promote.add_argument("--run", required=True, metavar="SLUG")
     promote.add_argument("--evaluation-id", metavar="ID")
 
+    commands.add_parser("mcp", help="Run the pure-stdlib stdio MCP server")
+
     roofline = verbs["roofline"]
     roofline.add_argument("--device", required=True)
     roofline.add_argument("--ops", type=int, required=True)
@@ -48,6 +50,9 @@ def main(argv=None):
 
     arguments = vars(parser.parse_args(argv))
     name = arguments.pop("command")
+    if name == "mcp":
+        from .mcp import main as mcp_main
+        return mcp_main()
     if name == "promote":
         try:
             outcome = bench.promote_evaluation(**arguments)

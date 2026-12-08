@@ -28,7 +28,16 @@ Run the same script without `--freeze`. Each required accuracy check runs before
 
 Candidate fallback checks default to every selected case and preserve raw profiler artifacts on failure. For cheaper diagnostic runs set `check_fallback` in the spec to `once` or `off`. Formal comparisons need evidence for every case. The timed baseline uses the frozen benchmark's execution contract; set `check_baseline_fallback: true` to require the same device-only check when freezing it.
 
-Change **one causal lever per round** (or explicitly flag coupled edits for later ablation). Before writing the first candidate or redesigning a kernel, consult installed target-specific authoring/generation skills and `tilelang-harness kb` hardware pattern cards so the implementation targets the hardware's primary compute and data-movement engines instead of defaulting to a generic thread-level fallback. Anchor each hypothesis in `tilelang-harness roofline` and query shared or target knowledge with `tilelang-harness kb`. Use `--profile` for a single isolated capture when needed. **Never load large raw profiler trace dumps directly into context**—inspect compact native summary tables or slice raw traces with a short bounded script, and use any installed target-specific profiling or simulation skills for pipe-level or source-line attribution.
+Change **one causal lever per round** (or explicitly flag coupled edits for later ablation). Before writing the first candidate or redesigning a kernel, consult installed target-specific authoring/generation skills and hardware pattern cards so the implementation targets the hardware's primary compute and data-movement engines instead of defaulting to a generic thread-level fallback. Anchor each hypothesis in roofline bounds and knowledge cards. When the `tilelang-harness` MCP server is attached, prefer calling `harness_kb`, `harness_roofline` (`compute` / `hardware_spec` / `targets`), and `harness_trace` (`summary` / `promote`) directly; otherwise use the parity CLI:
+
+```bash
+tilelang-harness kb --target <target> --query "<keyword>"
+tilelang-harness kb --target <target> --read "<card_id>"
+tilelang-harness roofline --target <target> --device <sku> --ops <N> --bytes-moved <B> --duration-ms <ms> --dtype <dtype> --engine <engine>
+tilelang-harness promote --project <name> --run <run_id>
+```
+
+Use `--profile` for a single isolated capture when needed. **Never load large raw profiler trace dumps directly into context**—inspect compact native summary tables or slice raw traces with a short bounded script, and use any installed target-specific profiling or simulation skills for pipe-level or source-line attribution.
 
 ## Deliver
 
