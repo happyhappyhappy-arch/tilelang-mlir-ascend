@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from typing import Any, TextIO
 
+from tilelang_harness import __version__ as PACKAGE_VERSION
 from tilelang_harness.core.history import dumps_json, sanitize_json
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -80,7 +81,7 @@ class MCPServer:
         registry: ToolRegistry,
         *,
         name: str = "tilelang-harness",
-        version: str = "0.1.0",
+        version: str = PACKAGE_VERSION,
         instructions: str | None = None,
     ) -> None:
         self.registry = registry

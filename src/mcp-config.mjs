@@ -98,7 +98,7 @@ export function resolveMcpConfigTarget(hostOrId = 'agent', scope = 'local') {
 
   if (host.id === 'antigravity') {
     const relativePath = resolvedScope === 'global'
-      ? '.gemini/antigravity/mcp_config.json'
+      ? '.gemini/config/mcp_config.json'
       : '.mcp.json';
     const displayPath = resolvedScope === 'global' ? `~/${relativePath}` : relativePath;
     return {
@@ -112,6 +112,38 @@ export function resolveMcpConfigTarget(hostOrId = 'agent', scope = 'local') {
       entry,
       delete_if_empty: resolvedScope === 'local',
       snippet: `${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: entry } }, null, 2)}\n`,
+    };
+  }
+
+  if (host.id === 'deepseek-harness') {
+    const relativePath = '.dsh/cordis.patch.yml';
+    const displayPath = resolvedScope === 'global' ? `~/${relativePath}` : relativePath;
+    const argsYaml = entry.args.map((arg) => `          - ${arg}`).join('\n');
+    return {
+      host: host.id,
+      label: host.label,
+      scope: resolvedScope,
+      format: 'yaml',
+      relative_path: relativePath,
+      config_path: displayPath,
+      server_name: MCP_SERVER_NAME,
+      entry,
+      delete_if_empty: resolvedScope === 'local',
+      snippet: [
+        MCP_START_MARKER,
+        '- insert:',
+        `    - id: ${MCP_SERVER_NAME}-mcp`,
+        '      name: "@deepseek-ai/dsh-mcp-client"',
+        '      config:',
+        `        serverName: ${MCP_SERVER_NAME}`,
+        '        transport: stdio',
+        `        command: ${entry.command}`,
+        '        args:',
+        argsYaml,
+        '        toolLoading: eager',
+        MCP_END_MARKER,
+        '',
+      ].join('\n'),
     };
   }
 
@@ -170,17 +202,17 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
-function extractTomlManagedBlock(text) {
+function extractManagedBlock(text, formatLabel) {
   const starts = countOccurrences(text, MCP_START_MARKER);
   const ends = countOccurrences(text, MCP_END_MARKER);
   if (starts === 0 && ends === 0) return null;
   if (starts !== 1 || ends !== 1) {
-    throw new Error('ambiguous tilelang-harness MCP block in TOML config; file preserved');
+    throw new Error(`ambiguous tilelang-harness MCP block in ${formatLabel} config; file preserved`);
   }
   const startIdx = text.indexOf(MCP_START_MARKER);
   const endIdx = text.indexOf(MCP_END_MARKER);
   if (startIdx > endIdx) {
-    throw new Error('malformed tilelang-harness MCP block in TOML config; file preserved');
+    throw new Error(`malformed tilelang-harness MCP block in ${formatLabel} config; file preserved`);
   }
   return {
     startIdx,
@@ -193,7 +225,20 @@ function hasUnmanagedCodexSection(text) {
   return /^\s*\[mcp_servers\.(?:"tilelang-harness"|'tilelang-harness'|tilelang-harness)\s*\]\s*(?:#.*)?$/m.test(text);
 }
 
-function stripTomlBlock(text, block) {
+function hasUnmanagedDshEntry(text) {
+  return /^\s*serverName:\s*(?:"tilelang-harness"|'tilelang-harness'|tilelang-harness)\s*(?:#.*)?$/m.test(text)
+    || /^\s*-?\s*id:\s*(?:"tilelang-harness-mcp"|'tilelang-harness-mcp'|tilelang-harness-mcp)\s*(?:#.*)?$/m.test(text);
+}
+
+function isBlockFormat(format) {
+  return format === 'toml' || format === 'yaml';
+}
+
+function hasUnmanagedBlockEntry(format, text) {
+  return format === 'yaml' ? hasUnmanagedDshEntry(text) : hasUnmanagedCodexSection(text);
+}
+
+function stripManagedBlock(text, block) {
   const before = text.slice(0, block.startIdx).replace(/[ \t]*(\r?\n){1,2}$/, '');
   const after = text.slice(block.endIdx).replace(/^(\r?\n){1,2}/, '');
   if (!before.trim() && !after.trim()) return null;
@@ -211,6 +256,7 @@ function matchEol(blockText, referenceText) {
 
 function parseJsonObject(filePath) {
   const raw = fs.readFileSync(filePath, 'utf8');
+  if (!raw.trim()) return {};
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -246,9 +292,9 @@ export function inspectMcpConfig({
   }
 
   try {
-    if (spec.format === 'toml') {
+    if (isBlockFormat(spec.format)) {
       const text = fs.readFileSync(filePath, 'utf8');
-      const block = extractTomlManagedBlock(text);
+      const block = extractManagedBlock(text, spec.format.toUpperCase());
       if (block) {
         const matches = block.normalized === spec.snippet;
         return {
@@ -261,7 +307,7 @@ export function inspectMcpConfig({
           ok: matches,
         };
       }
-      const unmanaged = hasUnmanagedCodexSection(text);
+      const unmanaged = hasUnmanagedBlockEntry(spec.format, text);
       return {
         host: spec.host,
         scope: spec.scope,
@@ -325,9 +371,9 @@ export function installMcpConfig({
   const filePath = path.join(root, ...spec.relative_path.split('/'));
   const exists = fs.existsSync(filePath);
 
-  if (spec.format === 'toml') {
+  if (isBlockFormat(spec.format)) {
     const existingText = exists ? fs.readFileSync(filePath, 'utf8') : '';
-    const block = extractTomlManagedBlock(existingText);
+    const block = extractManagedBlock(existingText, spec.format.toUpperCase());
     let nextText;
     let status;
 
@@ -345,9 +391,9 @@ export function installMcpConfig({
         status = checkOnly ? 'ready' : 'updated';
       }
     } else {
-      if (hasUnmanagedCodexSection(existingText)) {
+      if (hasUnmanagedBlockEntry(spec.format, existingText)) {
         throw new Error(
-          `unmanaged [mcp_servers.${spec.server_name}] section already exists in ${filePath}; edit manually to avoid clobbering user config`,
+          `unmanaged "${spec.server_name}" MCP entry already exists in ${filePath}; edit manually to avoid clobbering user config`,
         );
       }
       const eol = existingText.includes('\r\n') ? '\r\n' : '\n';
@@ -444,9 +490,9 @@ export function uninstallMcpConfig({
     };
   }
 
-  if (spec.format === 'toml') {
+  if (isBlockFormat(spec.format)) {
     const existingText = fs.readFileSync(filePath, 'utf8');
-    const block = extractTomlManagedBlock(existingText);
+    const block = extractManagedBlock(existingText, spec.format.toUpperCase());
     if (!block) {
       return {
         status: dryRun ? 'dry_run' : 'unchanged',
@@ -462,7 +508,7 @@ export function uninstallMcpConfig({
         `user-modified tilelang-harness MCP block in ${filePath} refuses uninstall (pass --force to override)`,
       );
     }
-    const nextText = stripTomlBlock(existingText, block);
+    const nextText = stripManagedBlock(existingText, block);
     const action = nextText === null && spec.delete_if_empty ? 'delete' : 'remove_entry';
     if (!dryRun) {
       if (action === 'delete') {

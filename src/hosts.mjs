@@ -73,6 +73,23 @@ export const HOSTS = Object.freeze({
       instructionFile: '.agents/AGENTS.md',
     }),
   }),
+  'deepseek-harness': Object.freeze({
+    id: 'deepseek-harness',
+    label: 'DeepSeek Harness',
+    aliases: Object.freeze(['dsh', 'deepseek']),
+    local: Object.freeze({
+      rootDir: '.dsh',
+      skillsDir: '.dsh/skills',
+      metadataDir: '.dsh/.harness',
+      instructionFile: 'AGENTS.md',
+    }),
+    global: Object.freeze({
+      rootDir: '.dsh',
+      skillsDir: '.dsh/skills',
+      metadataDir: '.dsh/.harness',
+      instructionFile: '.dsh/AGENTS.md',
+    }),
+  }),
 });
 
 export const CANONICAL_HOST_IDS = Object.freeze(Object.keys(HOSTS));
@@ -135,7 +152,7 @@ export function resolveHost(name) {
   const host = ALIAS_MAP.get(key);
   if (!host) {
     throw new Error(
-      `unsupported host "${name}"; choose one of: ${CANONICAL_HOST_IDS.join(', ')} (aliases: agy, claude, .agents, agents, .agent, generic)`,
+      `unsupported host "${name}"; choose one of: ${CANONICAL_HOST_IDS.join(', ')} (aliases: agy, claude, dsh, deepseek, .agents, agents, .agent, generic)`,
     );
   }
   return host;

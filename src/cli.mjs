@@ -88,7 +88,7 @@ Options:
   -g, --global            Configure host MCP in user home (default for mcp install/uninstall)
   -l, --local             Configure project-local MCP in target directory
   -d, --dir <path>        Target project directory for --local (default: ".")
-      --host <name>       Target host(s): codex | antigravity | claude-code | agent
+      --host <name>       Target host(s): codex | antigravity | claude-code | agent | deepseek-harness
       --config            Print MCP client configuration snippet without modifying files
       --check             Preview mcp install without writing files
       --dry-run           Preview mcp uninstall without modifying files
@@ -126,8 +126,8 @@ Common Options:
   -l, --local             Install/manage locally in a project directory
   -d, --dir <path>        Target project directory for --local (default: ".")
                           Aliases: -w, --workspace, --project-dir
-      --host <name>       Target host: codex | antigravity | claude-code | agent
-                          Aliases: agy, claude, .agents, agents, .agent, generic
+      --host <name>       Target host: codex | antigravity | claude-code | agent | deepseek-harness
+                          Aliases: agy, claude, dsh, deepseek, .agents, agents, .agent, generic
                           (init accepts comma-separated or repeated --host)
       --target <list>     Hardware target(s) to install (default: core skills only)
       --with-autopilot    Also install the tilelang-autopilot skill (default: off)

@@ -1182,8 +1182,9 @@ test('mcp --config renders host-specific MCP snippets and --help prints usage', 
   for (const [host, expectedFormat, expectedMarker] of [
     ['codex', 'toml', '[mcp_servers.tilelang-harness]'],
     ['claude-code', 'json', 'claude mcp add tilelang-harness'],
-    ['antigravity', 'json', 'mcp_config.json'],
+    ['antigravity', 'json', '.gemini/config/mcp_config.json'],
     ['agent', 'json', '"tilelang-harness"'],
+    ['deepseek-harness', 'yaml', '@deepseek-ai/dsh-mcp-client'],
   ]) {
     const res = await runCliInProcess(['mcp', '--config', '--global', '--host', host, '--json']);
     assert.equal(res.code, 0, res.stderr);
@@ -1198,15 +1199,17 @@ test('mcp --config renders host-specific MCP snippets and --help prints usage', 
   }
 });
 
-test('mcp install/uninstall merges JSON and TOML non-destructively and guards conflicts', async () => {
+test('mcp install/uninstall merges JSON, TOML, and DSH YAML non-destructively and handles empty JSON', async () => {
   await withTempDir(async (tmp) => {
     const home = path.join(tmp, 'home');
     const workspace = path.join(tmp, 'repo');
     fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
-    fs.mkdirSync(path.join(home, '.gemini', 'antigravity'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.dsh'), { recursive: true });
     fs.mkdirSync(workspace, { recursive: true });
 
-    // Pre-existing user configs for Codex (TOML), Claude Code (global JSON), and Antigravity (global JSON)
+    // Pre-existing user configs for Codex (TOML), Claude Code (global JSON),
+    // Antigravity (empty 0-byte JSON), and DeepSeek Harness (Cordis YAML patch)
     const codexPath = path.join(home, '.codex', 'config.toml');
     fs.writeFileSync(codexPath, 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "other-mcp"\n', 'utf8');
 
@@ -1216,25 +1219,31 @@ test('mcp install/uninstall merges JSON and TOML non-destructively and guards co
       mcpServers: { other: { command: 'other-mcp', args: [] } },
     }, null, 2), 'utf8');
 
-    const agyPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
-    fs.writeFileSync(agyPath, JSON.stringify({
-      mcpServers: { github: { command: 'gh-mcp', args: [] } },
-    }, null, 2), 'utf8');
+    const agyPath = path.join(home, '.gemini', 'config', 'mcp_config.json');
+    fs.writeFileSync(agyPath, '', 'utf8');
+
+    const dshPath = path.join(home, '.dsh', 'cordis.patch.yml');
+    fs.writeFileSync(
+      dshPath,
+      '- insert:\n    - id: existing-mcp\n      name: "@deepseek-ai/dsh-mcp-client"\n      config:\n        serverName: existing\n',
+      'utf8',
+    );
 
     // --check previews without mutating files
     const check = await runCliInProcess(
-      ['mcp', 'install', '--global', '--host', 'codex,claude-code,antigravity', '--check', '--json'],
+      ['mcp', 'install', '--global', '--host', 'codex,claude-code,antigravity,dsh', '--check', '--json'],
       { homeDir: home },
     );
     assert.equal(check.code, 0, check.stderr);
     const checkList = JSON.parse(check.stdout);
-    assert.equal(checkList.length, 3);
+    assert.equal(checkList.length, 4);
     assert.ok(checkList.every((r) => r.status === 'ready'));
     assert.ok(!fs.readFileSync(codexPath, 'utf8').includes('tilelang-harness'));
+    assert.equal(fs.readFileSync(agyPath, 'utf8'), '');
 
-    // Install across all 3 hosts atomically
+    // Install across all 4 hosts atomically
     const installed = await runCliInProcess(
-      ['mcp', 'install', '--global', '--host', 'codex,claude-code,antigravity', '--json'],
+      ['mcp', 'install', '--global', '--host', 'codex,claude-code,antigravity,dsh', '--json'],
       { homeDir: home },
     );
     assert.equal(installed.code, 0, installed.stderr);
@@ -1252,12 +1261,16 @@ test('mcp install/uninstall merges JSON and TOML non-destructively and guards co
     assert.deepEqual(claudeJson.mcpServers['tilelang-harness'], { command: 'tilelang-harness', args: ['mcp'] });
 
     const agyJson = JSON.parse(fs.readFileSync(agyPath, 'utf8'));
-    assert.deepEqual(agyJson.mcpServers.github, { command: 'gh-mcp', args: [] });
     assert.deepEqual(agyJson.mcpServers['tilelang-harness'], { command: 'tilelang-harness', args: ['mcp'] });
+
+    const dshText = fs.readFileSync(dshPath, 'utf8');
+    assert.ok(dshText.includes('id: existing-mcp'));
+    assert.ok(dshText.includes('id: tilelang-harness-mcp'));
+    assert.ok(dshText.includes('serverName: tilelang-harness'));
 
     // Re-running install is idempotent
     const second = await runCliInProcess(
-      ['mcp', 'install', '--global', '--host', 'codex,antigravity', '--json'],
+      ['mcp', 'install', '--global', '--host', 'codex,antigravity,dsh', '--json'],
       { homeDir: home },
     );
     assert.equal(second.code, 0, second.stderr);
@@ -1282,7 +1295,7 @@ test('mcp install/uninstall merges JSON and TOML non-destructively and guards co
 
     // Uninstall removes only tilelang-harness and preserves other entries & files
     const uninstalled = await runCliInProcess(
-      ['mcp', 'uninstall', '--global', '--host', 'codex,claude-code,antigravity', '--json'],
+      ['mcp', 'uninstall', '--global', '--host', 'codex,claude-code,antigravity,dsh', '--json'],
       { homeDir: home },
     );
     assert.equal(uninstalled.code, 0, uninstalled.stderr);
@@ -1290,50 +1303,61 @@ test('mcp install/uninstall merges JSON and TOML non-destructively and guards co
     assert.ok(fs.readFileSync(codexPath, 'utf8').includes('[mcp_servers.other]'));
     assert.equal(JSON.parse(fs.readFileSync(claudePath, 'utf8')).theme, 'dark');
     assert.equal(JSON.parse(fs.readFileSync(claudePath, 'utf8')).mcpServers['tilelang-harness'], undefined);
-    assert.ok(JSON.parse(fs.readFileSync(agyPath, 'utf8')).mcpServers.github);
-    assert.equal(JSON.parse(fs.readFileSync(agyPath, 'utf8')).mcpServers['tilelang-harness'], undefined);
+    assert.equal(JSON.parse(fs.readFileSync(agyPath, 'utf8')).mcpServers, undefined);
+    assert.ok(fs.readFileSync(dshPath, 'utf8').includes('id: existing-mcp'));
+    assert.ok(!fs.readFileSync(dshPath, 'utf8').includes('tilelang-harness'));
 
-    // Local .mcp.json is created on install and deleted when empty on uninstall
+    // Local .mcp.json and .dsh/cordis.patch.yml are created on install and deleted when empty on uninstall
     const localInstall = await runCliInProcess(
-      ['mcp', 'install', '--local', '--dir', workspace, '--host', 'claude-code', '--json'],
+      ['mcp', 'install', '--local', '--dir', workspace, '--host', 'claude-code,dsh', '--json'],
       { homeDir: home },
     );
     assert.equal(localInstall.code, 0, localInstall.stderr);
     const localMcpPath = path.join(workspace, '.mcp.json');
+    const localDshPath = path.join(workspace, '.dsh', 'cordis.patch.yml');
     assert.ok(fs.existsSync(localMcpPath));
+    assert.ok(fs.existsSync(localDshPath));
 
     const localUninstall = await runCliInProcess(
-      ['mcp', 'uninstall', '--local', '--dir', workspace, '--host', 'claude-code', '--json'],
+      ['mcp', 'uninstall', '--local', '--dir', workspace, '--host', 'claude-code,dsh', '--json'],
       { homeDir: home },
     );
     assert.equal(localUninstall.code, 0, localUninstall.stderr);
-    assert.equal(JSON.parse(localUninstall.stdout).action, 'delete');
+    assert.ok(JSON.parse(localUninstall.stdout).every((r) => r.action === 'delete'));
     assert.equal(fs.existsSync(localMcpPath), false);
+    assert.equal(fs.existsSync(localDshPath), false);
   });
 });
 
-test('init --with-mcp integrates with doctor and uninstall cleanly', async () => {
+test('init --with-mcp integrates with doctor and uninstall across codex, antigravity, and deepseek-harness', async () => {
+  assert.equal(resolveHost('dsh').id, 'deepseek-harness');
+  assert.equal(resolveHost('deepseek').id, 'deepseek-harness');
+
   await withTempDir(async (tmp) => {
     const home = path.join(tmp, 'home');
     fs.mkdirSync(home, { recursive: true });
 
     const init = await runCliInProcess(
-      ['init', '--global', '--host', 'codex,antigravity', '--with-mcp', '--json'],
+      ['init', '--global', '--host', 'codex,antigravity,dsh', '--with-mcp', '--json'],
       { homeDir: home },
     );
     assert.equal(init.code, 0, init.stderr);
     const results = JSON.parse(init.stdout);
-    assert.equal(results.length, 2);
+    assert.equal(results.length, 3);
     assert.ok(results.every((r) => r.with_mcp === true && r.mcp.status === 'configured'));
+    assert.ok(fs.existsSync(path.join(home, '.dsh', 'skills', 'tilelang-optimize', 'SKILL.md')));
+    assert.ok(fs.existsSync(path.join(home, '.dsh', 'AGENTS.md')));
+    assert.ok(fs.existsSync(path.join(home, '.dsh', 'cordis.patch.yml')));
 
     const docOk = await runCliInProcess(['doctor', '--global', '--json'], { homeDir: home });
     assert.equal(docOk.code, 0, docOk.stderr);
     const report = JSON.parse(docOk.stdout);
     assert.ok(report.ok);
+    assert.equal(report.installations.length, 3);
     assert.ok(report.installations.every((i) => i.mcp && i.mcp.status === 'configured'));
 
-    // Removing the MCP file triggers a doctor warning
-    const agyMcp = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+    // Removing the Antigravity MCP file triggers a doctor warning
+    const agyMcp = path.join(home, '.gemini', 'config', 'mcp_config.json');
     fs.unlinkSync(agyMcp);
     const docWarn = await runCliInProcess(['doctor', '--global', '--host', 'antigravity', '--json'], { homeDir: home });
     assert.equal(docWarn.code, 0, docWarn.stderr);
@@ -1341,11 +1365,13 @@ test('init --with-mcp integrates with doctor and uninstall cleanly', async () =>
     assert.equal(warnReport.installations[0].mcp.status, 'missing');
     assert.match(warnReport.installations[0].warnings.join('\n'), /tilelang-harness mcp install/);
 
-    // Uninstall cleans up managed codex MCP block too
-    const uninst = await runCliInProcess(['uninstall', '--global', '--host', 'codex', '--json'], { homeDir: home });
-    assert.equal(uninst.code, 0, uninst.stderr);
-    assert.equal(JSON.parse(uninst.stdout).mcp_action, 'remove_entry');
-    assert.ok(!fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8').includes('tilelang-harness'));
+    // Uninstall cleans up managed codex & dsh MCP blocks too
+    for (const [hostId, cfgRel] of [['codex', '.codex/config.toml'], ['dsh', '.dsh/cordis.patch.yml']]) {
+      const uninst = await runCliInProcess(['uninstall', '--global', '--host', hostId, '--json'], { homeDir: home });
+      assert.equal(uninst.code, 0, uninst.stderr);
+      assert.equal(JSON.parse(uninst.stdout).mcp_action, 'remove_entry');
+      assert.ok(!fs.readFileSync(path.join(home, ...cfgRel.split('/')), 'utf8').includes('tilelang-harness'));
+    }
   });
 });
 

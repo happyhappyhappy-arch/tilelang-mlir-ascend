@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from tilelang_harness import __version__ as PACKAGE_VERSION
 from tilelang_harness import bench
 from tilelang_harness.core import operations
 from tilelang_harness.core.history import DEFAULT_HISTORY, RUNTIME_DIR, resolve_project, validate_slug
@@ -17,8 +20,25 @@ DEFAULT_INSTRUCTIONS = (
     "Use TileLang Harness MCP tools to query micro-architecture knowledge (harness_kb), "
     "inspect verified device specs and compute roofline bounds (harness_roofline), "
     "and inspect project evaluation state or promote deferred evaluations (harness_trace). "
+    "Pass `workspace` (the operator repository path) when the host MCP server runs outside the active repo. "
     "Run accuracy and paired timing in-process via tilelang_harness.bench."
 )
+
+
+@contextmanager
+def _in_workspace(workspace: str | None):
+    if workspace is None:
+        yield
+        return
+    target_dir = Path(workspace).expanduser().resolve()
+    if not target_dir.is_dir():
+        raise ValueError(f"workspace directory does not exist: {workspace!r}")
+    previous = Path.cwd()
+    os.chdir(target_dir)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 def _history_arg(arguments: dict[str, Any]):
@@ -64,6 +84,7 @@ def _handle_kb(arguments: dict[str, Any]) -> dict[str, Any]:
     if action not in ("search", "read", "distill"):
         raise ValueError(f"unsupported kb action: {action!r}; choose 'search', 'read', or 'distill'")
 
+    workspace = _optional_str(arguments, "workspace")
     kwargs: dict[str, Any] = {
         "target": _optional_str(arguments, "target"),
         "kb_backend": _optional_str(arguments, "kb_backend"),
@@ -83,7 +104,8 @@ def _handle_kb(arguments: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("entry must be a JSON object when action='distill'")
         kwargs["distill"] = entry
 
-    return operations.run_kb(**kwargs)
+    with _in_workspace(workspace):
+        return operations.run_kb(**kwargs)
 
 
 def _handle_roofline(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -135,6 +157,7 @@ def _handle_roofline(arguments: dict[str, Any]) -> dict[str, Any]:
                     "result": None, "error": str(exc) or type(exc).__name__}
         return {"operation": "hardware_spec", "target": target, "ok": True, "result": data, "error": None}
 
+    workspace = _optional_str(arguments, "workspace")
     kwargs: dict[str, Any] = {
         "target": _require_str(arguments, "target"),
         "device": _require_str(arguments, "device"),
@@ -155,7 +178,8 @@ def _handle_roofline(arguments: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("layer_bytes must be an object mapping layer names to integer bytes")
         kwargs["layer_bytes"] = layer_bytes
 
-    return operations.run_roofline(**kwargs)
+    with _in_workspace(workspace):
+        return operations.run_roofline(**kwargs)
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -258,26 +282,28 @@ def _handle_trace(arguments: dict[str, Any]) -> dict[str, Any]:
     if action not in ("summary", "promote"):
         raise ValueError(f"unsupported trace action: {action!r}; choose 'summary' or 'promote'")
 
-    if action == "promote":
-        project = _require_str(arguments, "project")
-        run = _require_str(arguments, "run")
-        evaluation_id = _optional_str(arguments, "evaluation_id")
-        try:
-            outcome = bench.promote_evaluation(project=project, run=run, evaluation_id=evaluation_id)
-            return {"operation": "promote", "target": None, "ok": True, "result": outcome, "error": None}
-        except (OSError, ValueError) as exc:
-            return {"operation": "promote", "target": None, "ok": False, "result": None, "error": str(exc)}
+    workspace = _optional_str(arguments, "workspace")
+    with _in_workspace(workspace):
+        if action == "promote":
+            project = _require_str(arguments, "project")
+            run = _require_str(arguments, "run")
+            evaluation_id = _optional_str(arguments, "evaluation_id")
+            try:
+                outcome = bench.promote_evaluation(project=project, run=run, evaluation_id=evaluation_id)
+                return {"operation": "promote", "target": None, "ok": True, "result": outcome, "error": None}
+            except (OSError, ValueError) as exc:
+                return {"operation": "promote", "target": None, "ok": False, "result": None, "error": str(exc)}
 
-    project_arg = _optional_str(arguments, "project")
-    project_slug = resolve_project(project_arg)
-    validate_slug(project_slug, "project")
-    limit = 10
-    if "limit" in arguments and arguments["limit"] is not None:
-        limit = _require_int(arguments, "limit")
-        if limit < 0:
-            raise ValueError("limit must be a non-negative integer")
-    summary = _summarize_project(project_slug, limit)
-    return {"operation": "trace_summary", "target": None, "ok": True, "result": summary, "error": None}
+        project_arg = _optional_str(arguments, "project")
+        project_slug = resolve_project(project_arg)
+        validate_slug(project_slug, "project")
+        limit = 10
+        if "limit" in arguments and arguments["limit"] is not None:
+            limit = _require_int(arguments, "limit")
+            if limit < 0:
+                raise ValueError("limit must be a non-negative integer")
+        summary = _summarize_project(project_slug, limit)
+        return {"operation": "trace_summary", "target": None, "ok": True, "result": summary, "error": None}
 
 
 def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
@@ -297,6 +323,7 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
                 "limit": {"type": "integer", "minimum": 0, "description": "Max search results (default 20)."},
                 "project": {"type": "string", "description": "Project slug for history and default distillation scope."},
                 "run": {"type": "string", "description": "Run slug for history logging."},
+                "workspace": {"type": "string", "description": "Optional operator workspace directory containing .tilelang-harness/."},
                 "no_history": {"type": "boolean", "description": "Disable history logging for this call."},
             },
             "additionalProperties": False,
@@ -322,6 +349,7 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
                 "layer_bytes": {"type": "object", "description": "Optional per-memory-layer byte map."},
                 "project": {"type": "string", "description": "Project slug for history logging."},
                 "run": {"type": "string", "description": "Run slug for history logging."},
+                "workspace": {"type": "string", "description": "Optional operator workspace directory containing .tilelang-harness/."},
                 "no_history": {"type": "boolean", "description": "Disable history logging for this call."},
             },
             "additionalProperties": False,
@@ -337,6 +365,7 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
             "properties": {
                 "action": {"type": "string", "enum": ["summary", "promote"], "default": "summary"},
                 "project": {"type": "string", "description": "Project slug (defaults to TILELANG_HARNESS_PROJECT or '_adhoc')."},
+                "workspace": {"type": "string", "description": "Optional operator workspace directory containing .tilelang-harness/."},
                 "run": {"type": "string", "description": "Run slug containing the evaluation (required when action='promote')."},
                 "evaluation_id": {"type": "string", "description": "Optional evaluation_id to promote (defaults to latest bench in run)."},
                 "limit": {"type": "integer", "minimum": 0, "description": "Max recent runs to include when action='summary' (default 10)."},
@@ -348,7 +377,7 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
     return registry
 
 
-def create_server(*, extra_tools: list[ToolSpec] | None = None, version: str = "0.1.0") -> MCPServer:
+def create_server(*, extra_tools: list[ToolSpec] | None = None, version: str = PACKAGE_VERSION) -> MCPServer:
     """Create a configured MCPServer backed by Harness Core tools."""
     registry = register_default_tools(ToolRegistry())
     for spec in extra_tools or ():

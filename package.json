@@ -1,6 +1,6 @@
 {
   "name": "tilelang-harness",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lightweight multi-backend CLI for installing and managing TileLang Harness skills and workspaces",
   "type": "module",
   "engines": {

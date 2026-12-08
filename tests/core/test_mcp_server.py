@@ -269,6 +269,50 @@ def test_mcp_trace_summary_and_deferred_promote(tmp_path, monkeypatch):
     assert (spec_dir / "group_best.json").is_file()
 
 
+def test_mcp_workspace_override_for_multi_workspace_hosts(tmp_path, monkeypatch):
+    host_cwd = tmp_path / "host_home"
+    op_repo = tmp_path / "operator_repo"
+    host_cwd.mkdir()
+    (op_repo / ".tilelang-harness" / "kda").mkdir(parents=True)
+    (op_repo / ".tilelang-harness" / "kda" / "spec.json").write_text(
+        json.dumps({"cases": {"c1": {"weight": 1, "group": "decode"}}}), encoding="utf-8",
+    )
+    monkeypatch.chdir(host_cwd)
+    monkeypatch.delenv("TILELANG_HARNESS_HISTORY", raising=False)
+    server = create_server()
+
+    # Without workspace, project is absent in host_cwd
+    missing = _call_tool(server, "harness_trace", {"action": "summary", "project": "kda"})
+    assert missing["structuredContent"]["result"]["exists"] is False
+
+    # With explicit workspace, reads/writes target operator_repo and restores host_cwd
+    found = _call_tool(server, "harness_trace", {
+        "action": "summary", "project": "kda", "workspace": str(op_repo),
+    })
+    assert found["isError"] is False
+    assert found["structuredContent"]["result"]["exists"] is True
+    assert Path.cwd() == host_cwd
+
+    distilled = _call_tool(server, "harness_kb", {
+        "action": "distill",
+        "target": "ascend",
+        "project": "kda",
+        "workspace": str(op_repo),
+        "no_history": True,
+        "entry": {"title": "Cross Workspace", "summary": "Saved into operator repo."},
+    })
+    assert distilled["isError"] is False
+    written = Path(distilled["structuredContent"]["result"]["distilled"]["path"])
+    assert written.is_relative_to(op_repo / ".tilelang-harness" / "kda")
+    assert Path.cwd() == host_cwd
+
+    bad_ws = _call_tool(server, "harness_trace", {
+        "action": "summary", "project": "kda", "workspace": str(tmp_path / "does_not_exist"),
+    })
+    assert bad_ws["isError"] is True
+    assert "workspace directory does not exist" in bad_ws["structuredContent"]["error"]
+
+
 @pytest.mark.parametrize("module_args", [["-m", "tilelang_harness.mcp"], ["-m", "tilelang_harness", "mcp"]])
 def test_mcp_stdio_subprocess_roundtrip(tmp_path, module_args):
     requests = "\n".join([
