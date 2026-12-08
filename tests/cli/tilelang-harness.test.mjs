@@ -1172,3 +1172,211 @@ test('setup reports remedies for an unwritable global prefix before installing s
       /writable user prefix|npm config set prefix/);
   });
 });
+
+test('mcp --config renders host-specific MCP snippets and --help prints usage', async () => {
+  const help = await runCliInProcess(['mcp', '--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /tilelang-harness mcp install/);
+  assert.match(help.stdout, /tilelang-harness mcp --config/);
+
+  for (const [host, expectedFormat, expectedMarker] of [
+    ['codex', 'toml', '[mcp_servers.tilelang-harness]'],
+    ['claude-code', 'json', 'claude mcp add tilelang-harness'],
+    ['antigravity', 'json', 'mcp_config.json'],
+    ['agent', 'json', '"tilelang-harness"'],
+  ]) {
+    const res = await runCliInProcess(['mcp', '--config', '--global', '--host', host, '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.host, host);
+    assert.equal(parsed.format, expectedFormat);
+    assert.deepEqual(parsed.entry, { command: 'tilelang-harness', args: ['mcp'] });
+
+    const human = await runCliInProcess(['mcp', '--config', '--global', '--host', host]);
+    assert.equal(human.code, 0, human.stderr);
+    assert.ok(human.stdout.includes(expectedMarker), human.stdout);
+  }
+});
+
+test('mcp install/uninstall merges JSON and TOML non-destructively and guards conflicts', async () => {
+  await withTempDir(async (tmp) => {
+    const home = path.join(tmp, 'home');
+    const workspace = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.gemini', 'antigravity'), { recursive: true });
+    fs.mkdirSync(workspace, { recursive: true });
+
+    // Pre-existing user configs for Codex (TOML), Claude Code (global JSON), and Antigravity (global JSON)
+    const codexPath = path.join(home, '.codex', 'config.toml');
+    fs.writeFileSync(codexPath, 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "other-mcp"\n', 'utf8');
+
+    const claudePath = path.join(home, '.claude.json');
+    fs.writeFileSync(claudePath, JSON.stringify({
+      theme: 'dark',
+      mcpServers: { other: { command: 'other-mcp', args: [] } },
+    }, null, 2), 'utf8');
+
+    const agyPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+    fs.writeFileSync(agyPath, JSON.stringify({
+      mcpServers: { github: { command: 'gh-mcp', args: [] } },
+    }, null, 2), 'utf8');
+
+    // --check previews without mutating files
+    const check = await runCliInProcess(
+      ['mcp', 'install', '--global', '--host', 'codex,claude-code,antigravity', '--check', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(check.code, 0, check.stderr);
+    const checkList = JSON.parse(check.stdout);
+    assert.equal(checkList.length, 3);
+    assert.ok(checkList.every((r) => r.status === 'ready'));
+    assert.ok(!fs.readFileSync(codexPath, 'utf8').includes('tilelang-harness'));
+
+    // Install across all 3 hosts atomically
+    const installed = await runCliInProcess(
+      ['mcp', 'install', '--global', '--host', 'codex,claude-code,antigravity', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(installed.code, 0, installed.stderr);
+    assert.ok(JSON.parse(installed.stdout).every((r) => r.status === 'configured'));
+
+    // Existing user settings & other MCP servers are preserved
+    const codexText = fs.readFileSync(codexPath, 'utf8');
+    assert.ok(codexText.includes('model = "gpt-5"'));
+    assert.ok(codexText.includes('[mcp_servers.other]'));
+    assert.ok(codexText.includes('[mcp_servers.tilelang-harness]'));
+
+    const claudeJson = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+    assert.equal(claudeJson.theme, 'dark');
+    assert.deepEqual(claudeJson.mcpServers.other, { command: 'other-mcp', args: [] });
+    assert.deepEqual(claudeJson.mcpServers['tilelang-harness'], { command: 'tilelang-harness', args: ['mcp'] });
+
+    const agyJson = JSON.parse(fs.readFileSync(agyPath, 'utf8'));
+    assert.deepEqual(agyJson.mcpServers.github, { command: 'gh-mcp', args: [] });
+    assert.deepEqual(agyJson.mcpServers['tilelang-harness'], { command: 'tilelang-harness', args: ['mcp'] });
+
+    // Re-running install is idempotent
+    const second = await runCliInProcess(
+      ['mcp', 'install', '--global', '--host', 'codex,antigravity', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(second.code, 0, second.stderr);
+    assert.ok(JSON.parse(second.stdout).every((r) => r.status === 'already_configured'));
+
+    // Conflict guard refuses to clobber custom user entry unless --force
+    agyJson.mcpServers['tilelang-harness'] = { command: 'custom-bin', args: ['mcp'] };
+    fs.writeFileSync(agyPath, JSON.stringify(agyJson, null, 2), 'utf8');
+    const conflict = await runCliInProcess(
+      ['mcp', 'install', '--global', '--host', 'antigravity'],
+      { homeDir: home },
+    );
+    assert.equal(conflict.code, 1);
+    assert.match(conflict.stderr, /differs.*--force/);
+
+    const forced = await runCliInProcess(
+      ['mcp', 'install', '--global', '--host', 'antigravity', '--force', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(forced.code, 0, forced.stderr);
+    assert.equal(JSON.parse(forced.stdout).status, 'updated');
+
+    // Uninstall removes only tilelang-harness and preserves other entries & files
+    const uninstalled = await runCliInProcess(
+      ['mcp', 'uninstall', '--global', '--host', 'codex,claude-code,antigravity', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(uninstalled.code, 0, uninstalled.stderr);
+    assert.ok(!fs.readFileSync(codexPath, 'utf8').includes('tilelang-harness'));
+    assert.ok(fs.readFileSync(codexPath, 'utf8').includes('[mcp_servers.other]'));
+    assert.equal(JSON.parse(fs.readFileSync(claudePath, 'utf8')).theme, 'dark');
+    assert.equal(JSON.parse(fs.readFileSync(claudePath, 'utf8')).mcpServers['tilelang-harness'], undefined);
+    assert.ok(JSON.parse(fs.readFileSync(agyPath, 'utf8')).mcpServers.github);
+    assert.equal(JSON.parse(fs.readFileSync(agyPath, 'utf8')).mcpServers['tilelang-harness'], undefined);
+
+    // Local .mcp.json is created on install and deleted when empty on uninstall
+    const localInstall = await runCliInProcess(
+      ['mcp', 'install', '--local', '--dir', workspace, '--host', 'claude-code', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(localInstall.code, 0, localInstall.stderr);
+    const localMcpPath = path.join(workspace, '.mcp.json');
+    assert.ok(fs.existsSync(localMcpPath));
+
+    const localUninstall = await runCliInProcess(
+      ['mcp', 'uninstall', '--local', '--dir', workspace, '--host', 'claude-code', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(localUninstall.code, 0, localUninstall.stderr);
+    assert.equal(JSON.parse(localUninstall.stdout).action, 'delete');
+    assert.equal(fs.existsSync(localMcpPath), false);
+  });
+});
+
+test('init --with-mcp integrates with doctor and uninstall cleanly', async () => {
+  await withTempDir(async (tmp) => {
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+
+    const init = await runCliInProcess(
+      ['init', '--global', '--host', 'codex,antigravity', '--with-mcp', '--json'],
+      { homeDir: home },
+    );
+    assert.equal(init.code, 0, init.stderr);
+    const results = JSON.parse(init.stdout);
+    assert.equal(results.length, 2);
+    assert.ok(results.every((r) => r.with_mcp === true && r.mcp.status === 'configured'));
+
+    const docOk = await runCliInProcess(['doctor', '--global', '--json'], { homeDir: home });
+    assert.equal(docOk.code, 0, docOk.stderr);
+    const report = JSON.parse(docOk.stdout);
+    assert.ok(report.ok);
+    assert.ok(report.installations.every((i) => i.mcp && i.mcp.status === 'configured'));
+
+    // Removing the MCP file triggers a doctor warning
+    const agyMcp = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+    fs.unlinkSync(agyMcp);
+    const docWarn = await runCliInProcess(['doctor', '--global', '--host', 'antigravity', '--json'], { homeDir: home });
+    assert.equal(docWarn.code, 0, docWarn.stderr);
+    const warnReport = JSON.parse(docWarn.stdout);
+    assert.equal(warnReport.installations[0].mcp.status, 'missing');
+    assert.match(warnReport.installations[0].warnings.join('\n'), /tilelang-harness mcp install/);
+
+    // Uninstall cleans up managed codex MCP block too
+    const uninst = await runCliInProcess(['uninstall', '--global', '--host', 'codex', '--json'], { homeDir: home });
+    assert.equal(uninst.code, 0, uninst.stderr);
+    assert.equal(JSON.parse(uninst.stdout).mcp_action, 'remove_entry');
+    assert.ok(!fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8').includes('tilelang-harness'));
+  });
+});
+
+test('bin executable runs stdio MCP server end-to-end via tilelang-harness mcp', () => {
+  withTempDir((tmp) => {
+    const input = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      JSON.stringify({
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'harness_roofline', arguments: { action: 'targets' } },
+      }),
+    ].join('\n') + '\n';
+
+    const proc = spawnSync(process.execPath, [BIN_PATH, 'mcp'], {
+      cwd: tmp,
+      input,
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.ifError(proc.error);
+    assert.equal(proc.status, 0, proc.stderr);
+    const responses = proc.stdout.trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(responses.length, 3);
+    assert.equal(responses[0].result.serverInfo.name, 'tilelang-harness');
+    assert.deepEqual(
+      responses[1].result.tools.map((t) => t.name),
+      ['harness_kb', 'harness_roofline', 'harness_trace'],
+    );
+    assert.equal(responses[2].result.isError, false);
+    assert.ok(responses[2].result.structuredContent.result.targets.some((t) => t.name === 'ascend'));
+  });
+});

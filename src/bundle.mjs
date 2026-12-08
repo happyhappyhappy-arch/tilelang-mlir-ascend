@@ -16,6 +16,11 @@ import {
   renderEntryForHost,
   renderSkillFileForHost,
 } from './hosts.mjs';
+import {
+  inspectMcpConfig,
+  installMcpConfig,
+  uninstallMcpConfig,
+} from './mcp-config.mjs';
 
 import {
   ALL_SKILL_NAMES,
@@ -400,7 +405,7 @@ function readBundle({ assetsRoot, packageRoot, skillNames, targets, withAutopilo
   return { selection, layout, entryText: loadSourceEntry(assetsRoot, layout), filesMap };
 }
 
-export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageInfo(), selection = null) {
+export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageInfo(), selection = null, { withMcp = false } = {}) {
   const digests = {};
   for (const key of Object.keys(filesMap).sort()) {
     digests[key] = sha256(filesMap[key]);
@@ -420,6 +425,9 @@ export function buildManifest(filesMap, entryText, layout, pkgInfo = getPackageI
   if (selection && Array.isArray(selection.targets)) {
     manifest.targets = [...selection.targets];
     manifest.with_autopilot = Boolean(selection.withAutopilot);
+  }
+  if (withMcp) {
+    manifest.with_mcp = true;
   }
   return manifest;
 }
@@ -501,6 +509,8 @@ export function installWorkspace({
   assetsRoot = path.join(packageRoot, 'assets'),
   targets,
   withAutopilot = false,
+  withMcp = false,
+  force = false,
   skillNames,
   checkOnly = false,
   packageInfo = getPackageInfo(),
@@ -512,7 +522,7 @@ export function installWorkspace({
     assetsRoot, packageRoot, skillNames, targets, withAutopilot,
   }, hostLayout);
   const effectiveSkillNames = layout.skillNames;
-  const expectedManifest = buildManifest(filesMap, entryText, layout, packageInfo, selection);
+  const expectedManifest = buildManifest(filesMap, entryText, layout, packageInfo, selection, { withMcp });
 
   // Validate symlinks and conflicts BEFORE writing anything.
   assertNoSymlinkPath(
@@ -569,13 +579,19 @@ export function installWorkspace({
     }
   }
 
+  const mcpPreview = withMcp
+    ? installMcpConfig({ workspace, scope: layout.scope, homeDir, host: layout.id, checkOnly: true, force })
+    : null;
+
   if (checkOnly) {
     return {
-      status: pendingSkills.length > 0 ? 'ready' : 'already_installed',
+      status: pendingSkills.length > 0 || (mcpPreview && mcpPreview.status === 'ready') ? 'ready' : 'already_installed',
       scope: layout.scope,
       host: layout.id,
       targets: selection ? selection.targets : null,
       with_autopilot: selection ? selection.withAutopilot : null,
+      with_mcp: Boolean(withMcp),
+      mcp: mcpPreview,
       install_root: root,
       skills_dir: path.join(root, ...layout.skillsDir.split('/')),
       instruction_file: instructionPath,
@@ -606,14 +622,24 @@ export function installWorkspace({
       );
     }
 
+    const mcpResult = withMcp
+      ? installMcpConfig({
+          workspace, scope: layout.scope, homeDir, host: layout.id, checkOnly: false, force, atomicWriter,
+        })
+      : null;
+
     atomicWriter(manifestPath, encodeCanonicalJson(expectedManifest));
 
     return {
-      status: pendingSkills.length > 0 ? 'installed' : 'already_installed',
+      status: pendingSkills.length > 0 || (mcpResult && mcpResult.status !== 'already_configured')
+        ? 'installed'
+        : 'already_installed',
       scope: layout.scope,
       host: layout.id,
       targets: selection ? selection.targets : null,
       with_autopilot: selection ? selection.withAutopilot : null,
+      with_mcp: Boolean(withMcp),
+      mcp: mcpResult,
       install_root: root,
       skills_dir: path.join(root, ...layout.skillsDir.split('/')),
       instruction_file: instructionPath,
@@ -652,7 +678,10 @@ export function prepareUpgrade({
     withAutopilot: withAutopilot ?? priorSelection.withAutopilot,
   }, beforeParsed.layout);
   const { filesMap, entryText } = bundle;
-  const afterManifest = buildManifest(filesMap, entryText, bundle.layout, packageInfo, bundle.selection);
+  const afterManifest = buildManifest(
+    filesMap, entryText, bundle.layout, packageInfo, bundle.selection,
+    { withMcp: Boolean(beforeManifest.with_mcp) },
+  );
   const effectiveLayout = {
     ...bundle.layout, skillNames: [...beforeParsed.layout.skillNames, ...bundle.layout.skillNames],
   };
@@ -1068,6 +1097,12 @@ export function uninstallWorkspace({
     }
   }
 
+  const mcpPreview = parsed.raw.with_mcp
+    ? uninstallMcpConfig({
+        workspace, scope: effectiveLayout.scope, homeDir, host: effectiveLayout.id, dryRun: true, force,
+      })
+    : null;
+
   if (dryRun) {
     return {
       status: 'dry_run',
@@ -1077,6 +1112,7 @@ export function uninstallWorkspace({
       files_to_remove: filesToRemove.map((f) => f.relative),
       instruction_file: effectiveLayout.instructionFile,
       instruction_action: instructionAction,
+      ...(mcpPreview ? { mcp_config_file: mcpPreview.config_file, mcp_action: mcpPreview.action } : {}),
       workspace_preserved: true,
     };
   }
@@ -1100,6 +1136,13 @@ export function uninstallWorkspace({
       atomicWriter(instructionFile, Buffer.from(nextInstructionContent, 'utf8'));
     }
 
+    const mcpUninstalled = parsed.raw.with_mcp
+      ? uninstallMcpConfig({
+          workspace, scope: effectiveLayout.scope, homeDir, host: effectiveLayout.id,
+          dryRun: false, force, atomicWriter,
+        })
+      : null;
+
     if (fs.existsSync(manifestPath)) {
       fs.unlinkSync(manifestPath);
     }
@@ -1116,6 +1159,7 @@ export function uninstallWorkspace({
       removed_files: filesToRemove.length,
       instruction_file: effectiveLayout.instructionFile,
       instruction_action: instructionAction,
+      ...(mcpUninstalled ? { mcp_config_file: mcpUninstalled.config_file, mcp_action: mcpUninstalled.action } : {}),
       workspace_preserved: true,
     };
   });
@@ -1335,6 +1379,21 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
     }
   }
 
+  const mcpStatus = parsed.raw.with_mcp
+    ? inspectMcpConfig({
+        workspace: effectiveLayout.scope === 'local' ? root : '.',
+        scope: effectiveLayout.scope,
+        homeDir: effectiveLayout.scope === 'global' ? root : os.homedir(),
+        host: effectiveLayout.id,
+      })
+    : null;
+  if (mcpStatus && !mcpStatus.ok) {
+    const scopeFlag = effectiveLayout.scope === 'global' ? '--global' : '--local';
+    warnings.push(
+      `MCP config ${mcpStatus.config_file} status=${mcpStatus.status}; run "tilelang-harness mcp install ${scopeFlag} --host ${effectiveLayout.id}"`,
+    );
+  }
+
   let upgradeAvailable = false;
   let selection = null;
   try {
@@ -1342,7 +1401,10 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
       ...inferSelectionFromManifest(parsed.raw), assetsRoot, packageRoot, skillNames,
     }, effectiveLayout);
     selection = bundle.selection;
-    const expectedManifest = buildManifest(bundle.filesMap, bundle.entryText, bundle.layout, packageInfo, selection);
+    const expectedManifest = buildManifest(
+      bundle.filesMap, bundle.entryText, bundle.layout, packageInfo, selection,
+      { withMcp: Boolean(parsed.raw.with_mcp) },
+    );
     const scopeFlag = effectiveLayout.scope === 'global' ? '--global' : '--local';
     if (parsed.package_version && parsed.package_version !== packageInfo.version) {
       upgradeAvailable = true;
@@ -1369,6 +1431,7 @@ function inspectLayout(root, layout, packageRoot, assetsRoot, skillNames, packag
     with_autopilot: typeof parsed.raw.with_autopilot === 'boolean'
       ? parsed.raw.with_autopilot
       : (selection ? selection.withAutopilot : null),
+    ...(mcpStatus ? { with_mcp: true, mcp: mcpStatus } : {}),
     install_root: root,
     skills_dir: effectiveLayout.skillsDir,
     instruction_file: effectiveLayout.instructionFile,

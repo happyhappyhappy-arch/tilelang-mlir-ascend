@@ -24,6 +24,11 @@ import {
   parseHostList,
   resolveHost,
 } from './hosts.mjs';
+import {
+  installMcpConfig,
+  resolveMcpConfigTarget,
+  uninstallMcpConfig,
+} from './mcp-config.mjs';
 import { renderBanner, runInteractiveInstallPrompt } from './prompt.mjs';
 
 async function runOffline(argv, streams) {
@@ -43,6 +48,56 @@ async function runOffline(argv, streams) {
   });
 }
 
+async function runMcpServer(streams) {
+  const script = fileURLToPath(new URL('../python/mcp.py', import.meta.url));
+  const interpreter = detectPython();
+  if (!interpreter.supported) throw new Error('MCP server requires Python 3.10 or newer on PATH');
+  const [python, ...prefix] = interpreter.command.split(' ');
+  const useInherit = streams.stdin === process.stdin
+    && streams.stdout === process.stdout
+    && streams.stderr === process.stderr;
+  const child = spawn(python, [...prefix, script], {
+    stdio: useInherit ? 'inherit' : ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  if (!useInherit) {
+    if (streams.stdin && typeof streams.stdin.pipe === 'function') {
+      streams.stdin.pipe(child.stdin);
+    } else {
+      child.stdin.end();
+    }
+    child.stdout.pipe(streams.stdout, { end: false });
+    child.stderr.pipe(streams.stderr, { end: false });
+  }
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (status) => resolve(status ?? 1));
+  });
+}
+
+function formatMcpHelp() {
+  return `tilelang-harness mcp — Run the stdio MCP server or manage host MCP registration
+
+Usage:
+  tilelang-harness mcp
+  tilelang-harness mcp install   [--global|--local] [--dir <path>] [--host <list>] [--check] [--force] [--json]
+  tilelang-harness mcp uninstall [--global|--local] [--dir <path>] [--host <list>] [--dry-run] [--force] [--json]
+  tilelang-harness mcp --config  [--global|--local] [--host <name>] [--json]
+
+Options:
+  -g, --global            Configure host MCP in user home (default for mcp install/uninstall)
+  -l, --local             Configure project-local MCP in target directory
+  -d, --dir <path>        Target project directory for --local (default: ".")
+      --host <name>       Target host(s): codex | antigravity | claude-code | agent
+      --config            Print MCP client configuration snippet without modifying files
+      --check             Preview mcp install without writing files
+      --dry-run           Preview mcp uninstall without modifying files
+      --force             Replace or remove a user-modified tilelang-harness MCP entry
+      --json              Output machine-readable JSON
+  -h, --help              Show this help
+`;
+}
+
 function formatHelp(pkg) {
   return `${pkg.name} v${pkg.version} — Multi-Backend TileLang Harness CLI
 
@@ -53,6 +108,7 @@ Usage:
 Commands:
   setup       Install the CLI globally and select agent skills (default in TTY)
   init        Install TileLang Harness skills and instructions (global or local)
+  mcp         Run the pure-stdlib stdio MCP server or manage host MCP registration
   roofline    Calculate hardware utilization and performance bounds
   kb          Search, read or distill knowledge cards
   promote     Commit a deferred bench evaluation to best.json / group_best.json
@@ -75,6 +131,7 @@ Common Options:
                           (init accepts comma-separated or repeated --host)
       --target <list>     Hardware target(s) to install (default: core skills only)
       --with-autopilot    Also install the tilelang-autopilot skill (default: off)
+      --with-mcp          Also register the tilelang-harness MCP server in host config
   -y, --yes               Skip interactive prompts and use defaults
       --json              Output machine-readable JSON
   -h, --help              Show help
@@ -83,10 +140,11 @@ Common Options:
 Examples:
   npx github:tile-ai/tilelang-harness
   npx github:tile-ai/tilelang-harness targets
-  npx github:tile-ai/tilelang-harness setup --global --host codex,claude-code
-  npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --target ascend
+  npx github:tile-ai/tilelang-harness setup --global --host codex,claude-code --with-mcp
+  npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --target ascend --with-mcp
   npx github:tile-ai/tilelang-harness setup --local --dir /path/to/repo --target ascend --with-autopilot
   tilelang-harness init --local --dir /path/to/another/repo  (configure skills with the installed CLI)
+  tilelang-harness mcp install --global --host codex,antigravity
   tilelang-harness doctor
   npx github:tile-ai/tilelang-harness upgrade --plan --global --host codex
   npx github:tile-ai/tilelang-harness upgrade --apply <PLAN_ID> --global --host codex
@@ -107,6 +165,9 @@ function parseArgs(argv) {
     targetProvided: false,
     withAutopilot: false,
     withAutopilotProvided: false,
+    withMcp: false,
+    withMcpProvided: false,
+    config: false,
     check: false,
     plan: false,
     apply: null,
@@ -170,6 +231,14 @@ function parseArgs(argv) {
     } else if (arg === '--no-autopilot') {
       flags.withAutopilot = false;
       flags.withAutopilotProvided = true;
+    } else if (arg === '--with-mcp') {
+      flags.withMcp = true;
+      flags.withMcpProvided = true;
+    } else if (arg === '--no-mcp') {
+      flags.withMcp = false;
+      flags.withMcpProvided = true;
+    } else if (arg === '--config') {
+      flags.config = true;
     } else if (arg === '--check') {
       flags.check = true;
     } else if (arg === '--plan') {
@@ -337,6 +406,10 @@ export async function main(
       streams.stdout.write(`${pkg.version}\n`);
       return 0;
     }
+    if (flags.help && rawCommand === 'mcp') {
+      streams.stdout.write(formatMcpHelp());
+      return 0;
+    }
     if (flags.help) {
       streams.stdout.write(formatHelp(pkg));
       return 0;
@@ -351,6 +424,124 @@ export async function main(
         streams.stdout.write(formatHelp(pkg));
         return 0;
       }
+    }
+
+    if (command === 'mcp') {
+      const subcommand = args[0] || null;
+      if (flags.config || subcommand === 'config') {
+        const hostToken = flags.hosts.length > 0 ? flags.hosts[0] : 'agent';
+        const scopeChoice = explicitScope(flags) || 'global';
+        const cfg = resolveMcpConfigTarget(hostToken, scopeChoice);
+        if (flags.json) {
+          printJson(cfg, streams.stdout);
+        } else {
+          streams.stdout.write(`Host:   ${cfg.label} (${cfg.host}, ${cfg.scope})\n`);
+          streams.stdout.write(`Config: ${cfg.config_path}\n`);
+          if (cfg.cli_command) {
+            streams.stdout.write(`CLI:    ${cfg.cli_command}\n`);
+          }
+          streams.stdout.write(`\n${cfg.snippet}`);
+        }
+        return 0;
+      }
+
+      if (subcommand === 'install') {
+        if (flags.dryRun) throw new Error('use --check to preview mcp install');
+        const scope = explicitScope(flags) || 'global';
+        const hostTokens = [];
+        for (const value of flags.hosts) {
+          for (const part of String(value).split(',')) {
+            const trimmed = part.trim();
+            if (trimmed) hostTokens.push(trimmed);
+          }
+        }
+        const hostIds = hostTokens.length > 0
+          ? [...new Set(hostTokens.map((t) => resolveHost(t).id))]
+          : ['codex'];
+        // Pre-validate every requested host before writing any file.
+        for (const hostId of hostIds) {
+          installMcpConfig({
+            workspace: flags.dir,
+            scope,
+            homeDir: streams.homeDir,
+            host: hostId,
+            checkOnly: true,
+            force: flags.force,
+          });
+        }
+        const results = hostIds.map((hostId) =>
+          installMcpConfig({
+            workspace: flags.dir,
+            scope,
+            homeDir: streams.homeDir,
+            host: hostId,
+            checkOnly: flags.check,
+            force: flags.force,
+          }),
+        );
+        if (flags.json) {
+          printJson(results.length === 1 ? results[0] : results, streams.stdout);
+        } else {
+          for (const res of results) {
+            const prefix = flags.check ? '[check]' : '✔';
+            streams.stdout.write(
+              `${prefix} MCP (${res.scope}, ${res.host}): ${res.status} → ${res.config_file}\n`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (subcommand === 'uninstall') {
+        const scope = explicitScope(flags) || 'global';
+        const hostTokens = [];
+        for (const value of flags.hosts) {
+          for (const part of String(value).split(',')) {
+            const trimmed = part.trim();
+            if (trimmed) hostTokens.push(trimmed);
+          }
+        }
+        const hostIds = hostTokens.length > 0
+          ? [...new Set(hostTokens.map((t) => resolveHost(t).id))]
+          : ['codex'];
+        // Pre-validate every requested host before modifying any file.
+        for (const hostId of hostIds) {
+          uninstallMcpConfig({
+            workspace: flags.dir,
+            scope,
+            homeDir: streams.homeDir,
+            host: hostId,
+            dryRun: true,
+            force: flags.force,
+          });
+        }
+        const results = hostIds.map((hostId) =>
+          uninstallMcpConfig({
+            workspace: flags.dir,
+            scope,
+            homeDir: streams.homeDir,
+            host: hostId,
+            dryRun: flags.dryRun,
+            force: flags.force,
+          }),
+        );
+        if (flags.json) {
+          printJson(results.length === 1 ? results[0] : results, streams.stdout);
+        } else {
+          for (const res of results) {
+            const prefix = flags.dryRun ? '[dry-run]' : '✔';
+            streams.stdout.write(
+              `${prefix} MCP (${res.scope}, ${res.host}): ${res.action} → ${res.config_file}\n`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (subcommand) {
+        throw new Error(`unknown mcp subcommand "${subcommand}"; run "tilelang-harness mcp --help"`);
+      }
+      return await runMcpServer(streams);
     }
 
     if (command === 'targets') {
@@ -441,6 +632,8 @@ export async function main(
           host: layout,
           targets: resolvedTargets,
           withAutopilot: flags.withAutopilot,
+          withMcp: flags.withMcp,
+          force: flags.force,
           checkOnly: true,
         });
       }
@@ -456,6 +649,8 @@ export async function main(
           host: layout,
           targets: resolvedTargets,
           withAutopilot: flags.withAutopilot,
+          withMcp: flags.withMcp,
+          force: flags.force,
           checkOnly: flags.check,
         }),
       );
@@ -463,7 +658,7 @@ export async function main(
         printJson(results.length === 1 ? results[0] : results, streams.stdout);
       } else {
         for (const res of results) {
-          const targetSummary = `targets=${resolvedTargets.join(',')}, mode=${flags.withAutopilot ? 'autopilot' : 'lean'}`;
+          const targetSummary = `targets=${resolvedTargets.join(',')}, mode=${flags.withAutopilot ? 'autopilot' : 'lean'}${res.with_mcp ? ', mcp=on' : ''}`;
           if (flags.check) {
             streams.stdout.write(
               `[check] scope=${res.scope} host=${res.host} status=${res.status} ${targetSummary} skills_dir=${res.skills_dir}\n`,
@@ -478,6 +673,9 @@ export async function main(
             );
           }
           streams.stdout.write(`  Entry:    ${res.instruction_file}\n`);
+          if (res.mcp) {
+            streams.stdout.write(`  MCP:      ${res.mcp.status} → ${res.mcp.config_file}\n`);
+          }
           if (res.manifest_path) {
             streams.stdout.write(`  Manifest: ${res.manifest_path}\n`);
           }
@@ -487,6 +685,9 @@ export async function main(
           streams.stdout.write('  • Open any kernel repository and start with $tilelang-optimize (or run `tilelang-harness --help`)\n');
           streams.stdout.write('  • Exclude ".tilelang-harness/" in .git/info/exclude (or .gitignore) to keep local runs and distilled KB untracked\n');
           streams.stdout.write('  • Run "tilelang-harness targets" to see active and placeholder backends\n');
+          if (!flags.withMcp) {
+            streams.stdout.write('  • Optional MCP tools: run "tilelang-harness mcp install --global --host <host>" to register the stdio MCP server\n');
+          }
           if (flags.withAutopilot) {
             streams.stdout.write('  • For bulk Autopilot pipelines, use $tilelang-autopilot with .tilelang-harness/<project>/\n');
           }
